@@ -1,0 +1,4 @@
+torch>=2.0.0
+torchaudio>=2.0.0
+elevenlabs>=1.0.0
+packaging>=21.0

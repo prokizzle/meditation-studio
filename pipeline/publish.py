@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""Prepare or publish a Example content manifest to the existing Supabase catalog.
+
+Dry run: python3 publish.py manifest.json --url https://PROJECT.supabase.co
+Live:    python3 publish.py manifest.json --url https://PROJECT.supabase.co --live
+Requires psql, DATABASE_URL and SUPABASE_SERVICE_ROLE_KEY only for --live.
+"""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.request import Request, urlopen
+
+
+def identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"example-[a-z0-9-]+", value):
+        raise ValueError("Content IDs must start with example- and use lowercase letters, digits, hyphens")
+    return value
+
+
+def required_text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Expected nonempty text")
+    return value
+
+
+def duration(path):
+    seconds = float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "csv=p=0", str(path),
+    ], text=True))
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(f"Invalid audio duration: {path}")
+    return max(1, round(seconds))
+
+
+def prepare(manifest, directory, url, bucket):
+    """Validate the whole bundle and measure audio before any remote operation."""
+    directory = directory.resolve()
+    rows = {"meditations": [], "chunks": [], "courses": []}
+    uploads = {}
+    seen = set()
+
+    def unique(value):
+        value = identifier(value)
+        if value in seen:
+            raise ValueError(f"Duplicate ID: {value}")
+        seen.add(value)
+        return value
+
+    def chunks(sections, meditation_id):
+        if not isinstance(sections, list) or not sections:
+            raise ValueError("Each meditation/template bundle needs sections")
+        for i, section in enumerate(sections):
+            chunk_id = unique(section["id"])
+            function = "rescue" if section.get("isRescue") else section["function"]
+            if function not in ("intro", "body", "rescue", "closing"):
+                raise ValueError(f"Invalid chunk function: {function}")
+            path = (directory / section["audio"]).resolve()
+            # resolve() collapses '..' and symlinks; require the result to still be
+            # inside the manifest's own directory before it is read, hashed, or
+            # uploaded (a live publish uploads to a public bucket).
+            if not path.is_relative_to(directory):
+                raise ValueError(f"Audio path escapes manifest directory: {section['audio']}")
+            if path.suffix.lower() != ".mp3" or not path.is_file():
+                raise ValueError(f"Missing MP3: {path}")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            key = f"example/{digest}.mp3"
+            uploads[key] = path
+            rows["chunks"].append({
+                "id": chunk_id, "meditation_id": meditation_id, "order_index": i,
+                "function": function, "text": required_text(section["transcript"]),
+                "audio_url": f"{url}/storage/v1/object/public/{bucket}/{key}",
+                "duration": duration(path),
+            })
+
+    for meditation in manifest.get("meditations", []):
+        mid = unique(meditation["id"])
+        chunks(meditation["sections"], mid)
+        metadata = meditation["metadata"]
+        rows["meditations"].append({
+            "id": mid, "title": required_text(metadata["suggestedTitle"]),
+            "theme": ", ".join(metadata.get("themes", [])), "has_chunks": True,
+            "duration": sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid),
+            "author": required_text(meditation.get("author", "Example Teacher")),
+        })
+    if manifest.get("templates"):
+        chunks(manifest["templates"], None)
+    if not rows["chunks"]:
+        raise ValueError("Manifest must contain meditations or templates")
+    if course := manifest.get("course"):
+        mids = [m["id"] for m in rows["meditations"]]
+        if not mids:
+            raise ValueError("A course needs meditations")
+        rows["courses"].append({
+            "id": unique(course["id"]), "title": required_text(course["title"]),
+            "description": course.get("description", ""), "meditation_ids": mids,
+        })
+    return rows, uploads
+
+
+# This tool only ever writes the Example Awareness Training catalog (see
+# backend/supabase/migrations/20260913000002_example_awareness_catalog.sql), not the
+# unprefixed BecomingOne catalog tables. Named here once so the record-type keys used
+# throughout this module ("meditations", "chunks", "courses") stay readable while the
+# SQL always targets the real, prefixed tables.
+EXAMPLE_TABLES = {
+    "meditations": "example_meditations",
+    "chunks": "example_chunks",
+    "courses": "example_courses",
+}
+
+
+def sql_for(rows):
+    """One transaction, stable IDs, and replacement of this bundle's section lists."""
+    statements = ["BEGIN;", "SET LOCAL standard_conforming_strings = on;"]
+    # Hex-encoded JSON keeps content out of SQL syntax (including psql metacommands).
+    def records(table):
+        encoded = json.dumps(rows[table], ensure_ascii=False).encode().hex()
+        return f"jsonb_populate_recordset(NULL::public.{EXAMPLE_TABLES[table]}, convert_from(decode('{encoded}', 'hex'), 'UTF8')::jsonb)"
+
+    for table in ("meditations", "chunks", "courses"):
+        if not rows[table]:
+            continue
+        columns = list(rows[table][0])
+        names = ", ".join(columns)
+        updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != "id")
+        insert_names = names + (", published_at" if table == "courses" else "")
+        select_names = names + (", now()" if table == "courses" else "")
+        statements.append(f"INSERT INTO public.{EXAMPLE_TABLES[table]} ({insert_names}) SELECT {select_names} FROM {records(table)} ON CONFLICT (id) DO UPDATE SET {updates};")
+    if rows["meditations"]:
+        statements.append(f"DELETE FROM public.{EXAMPLE_TABLES['chunks']} WHERE meditation_id IN (SELECT id FROM {records('meditations')}) AND id NOT IN (SELECT id FROM {records('chunks')});")
+    statements.append("COMMIT;")
+    return "\n".join(statements) + "\n"
+
+
+def request(url, key, method="GET", body=None, content_type="application/json"):
+    req = Request(url, data=body, method=method, headers={
+        "Authorization": f"Bearer {key}", "apikey": key,
+        "Content-Type": content_type, "x-upsert": "true",
+    })
+    with urlopen(req, timeout=120) as response:
+        return response.read()
+
+
+def redact_url(url_str):
+    """Return scheme://host of a URL, redacting userinfo, password, path, query.
+
+    Never falls back to `netloc`: with no hostname (e.g. `postgres://user:password@`),
+    `urlparse` still leaves `netloc` populated with the userinfo, and emitting it would
+    leak the credential this function exists to hide.
+    """
+    if not url_str:
+        return "<empty>"
+    try:
+        parsed = urlparse(url_str)
+        if not parsed.scheme or not parsed.netloc:
+            return "<invalid>"
+        if not parsed.hostname:
+            return f"{parsed.scheme}://<invalid host>"
+        return f"{parsed.scheme}://{parsed.hostname}"
+    except Exception:
+        return "<parse-error>"
+
+
+def pg_env(database_url):
+    """Parse a postgres:// URI into libpq PG* environment variables.
+
+    psql reads PGDATABASE as a bare database name, not a connection URI, so passing
+    the full DATABASE_URL through PGDATABASE silently breaks every live publish. Parse
+    it once here into the discrete PGHOST/PGPORT/PGUSER/PGPASSWORD/PGDATABASE (and
+    PGSSLMODE, if present) variables libpq actually reads, keeping the password out of
+    argv/ps by passing it through the child environment rather than a CLI flag.
+    """
+    parsed = urlparse(database_url)
+    if parsed.scheme not in ("postgres", "postgresql"):
+        raise ValueError(f"DATABASE_URL must be a postgres:// URI, got: {redact_url(database_url)}")
+    if not parsed.hostname:
+        raise ValueError(f"DATABASE_URL is missing a host: {redact_url(database_url)}")
+    env = {"PGHOST": parsed.hostname}
+    if parsed.port:
+        env["PGPORT"] = str(parsed.port)
+    if parsed.username:
+        env["PGUSER"] = unquote(parsed.username)
+    if parsed.password:
+        env["PGPASSWORD"] = unquote(parsed.password)
+    database = unquote(parsed.path.lstrip("/"))
+    if not database:
+        raise ValueError(f"DATABASE_URL is missing a database name: {redact_url(database_url)}")
+    env["PGDATABASE"] = database
+    sslmode = parse_qs(parsed.query).get("sslmode")
+    if sslmode:
+        env["PGSSLMODE"] = sslmode[0]
+    return env
+
+
+def publish(rows, uploads, url, bucket):
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    database = os.environ.get("DATABASE_URL")
+    if not key or not database:
+        raise ValueError("--live requires SUPABASE_SERVICE_ROLE_KEY and DATABASE_URL")
+    # Never pass raw DATABASE_URL in env to subprocess; extract only what psql needs.
+    try:
+        pg = pg_env(database)
+    except ValueError as e:
+        raise ValueError(f"Failed to parse DATABASE_URL: {redact_url(database)}") from e
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG") and k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")}
+    env.update(pg)
+    # Fail before uploading if psql/DB credentials are unavailable. No secret CLI args.
+    try:
+        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1"], env=env, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        raise ValueError(f"Database connection failed at {redact_url(database)}") from e
+    buckets = json.loads(request(f"{url}/storage/v1/bucket", key))
+    info = next((item for item in buckets if item["id"] == bucket), None)
+    if info is None:
+        request(f"{url}/storage/v1/bucket", key, "POST", json.dumps({
+            "id": bucket, "name": bucket, "public": True,
+            "allowed_mime_types": ["audio/mpeg"],
+        }).encode())
+    elif info.get("public") is not True:
+        raise ValueError("Publishing needs a public content bucket; will not change an existing private bucket")
+    for name, path in uploads.items():
+        request(f"{url}/storage/v1/object/{quote(bucket)}/{name}", key, "POST", path.read_bytes(), "audio/mpeg")
+    # Hash-addressed audio never overwrites a previous edition. Failed SQL may leave
+    # unreferenced audio; retry the same manifest to finish, without deleting assets.
+    try:
+        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1"], input=sql_for(rows), text=True, env=env, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        raise ValueError(f"SQL publish failed at {redact_url(database)}") from e
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--url", default=os.environ.get("SUPABASE_URL"), required=False)
+    parser.add_argument("--bucket", default="example-content")
+    parser.add_argument("--live", action="store_true")
+    args = parser.parse_args()
+    url = (args.url or "").rstrip("/")
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        parser.error("Set SUPABASE_URL or --url to the target project's origin")
+    if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        parser.error("Remote Supabase URLs must use HTTPS")
+    if not re.fullmatch(r"[a-z0-9-]+", args.bucket):
+        parser.error("Invalid bucket name")
+    manifest = json.loads(args.manifest.read_text())
+    rows, uploads = prepare(manifest, args.manifest.resolve().parent, url, args.bucket)
+    print(json.dumps({"target": url, "bucket": args.bucket, "live": args.live, "rows": rows}, indent=2))
+    if args.live:
+        publish(rows, uploads, url, args.bucket)
+        print("Published to Supabase; catalog content is visible to all signed-in users.")
+    else:
+        print("Dry run only. Local manifest is the draft; --live publishes to the shared catalog.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Publish failed: {error}", file=sys.stderr)
+        sys.exit(1)

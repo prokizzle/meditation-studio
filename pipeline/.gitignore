@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+output/
+*.mp3
+*.wav
+*.m4a

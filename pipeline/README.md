@@ -1,0 +1,130 @@
+# Example Awareness Training content
+
+Migrated from `awareness-apps/.claude/skills/{process-meditation,generate-course,generate-templates}`
+and `awareness-tools/meditation-pipeline` on 2026-09-13. The original pipeline's
+Firebase publisher is replaced with a Supabase publisher for this monorepo's catalog.
+The seven plain-text source transcripts and the teacher's style guide are included.
+
+## Setup
+
+Run from the GoodParts repository root. Python dependencies stay inside this tool;
+there is no app dependency or lockfile change. Install ffmpeg (includes ffprobe)
+and PostgreSQL's `psql` client through your usual system package manager.
+
+```sh
+python3 -m venv tools/meditation-pipeline/.venv
+tools/meditation-pipeline/.venv/bin/pip install -r tools/meditation-pipeline/requirements.txt
+```
+
+Provide `ELEVENLABS_API_KEY` in the environment for transcription/TTS. For publishing,
+provide `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `DATABASE_URL` for the **same**
+GoodParts Supabase project. Do not copy credentials from the old repository.
+`DATABASE_URL` needs catalog write privileges; `publish.py` parses it into the discrete
+libpq `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE` environment variables (and
+`PGSSLMODE`, if the URL sets `sslmode`) that `psql` actually reads, never passing the raw
+URI through `PGDATABASE` or as a command-line argument. The URL must include a database
+name; publishing fails fast if it does not. Keep credentials out of manifests and source
+control.
+
+## Workflows
+
+The canonical skills live in `.agents/skills/`; `.claude/skills/` links to those same files.
+
+- `process-meditation`: recording → timestamped transcription → reviewed sections → normalized audio.
+- `generate-course`: outline → scripts in the teacher's style → ElevenLabs audio → ordered course.
+- `generate-templates`: reusable intros, techniques, practice, rescues and closings.
+
+`tts.py --voice "Example Teacher" --sections sections.json -o output/chunks/` accepts
+an array of `{ "name": "Settling", "text": "All right..." }`. The default model is
+`eleven_multilingual_v2`; `--stability`, `--similarity`, and `--style` configure delivery.
+Voice names are resolved against the connected ElevenLabs account, not hardcoded IDs.
+Bracketed pacing notes belong in review copy, never in TTS input. Store desired pauses
+in the manifest; the current catalog does not automatically apply those notes.
+
+`transcribe.py recording.mp3 -o transcript.json` uses Scribe v2. Outputs and VAD
+boundaries use milliseconds. [ElevenLabs word timestamps](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+arrive in seconds and are converted before grouping. `vad.py recording.mp3 -o vad.json`
+is optional and downloads Silero VAD through Torch Hub on first use.
+
+## Manifest and publishing
+
+Use `output/<content-name>/manifest.json` as the editable source of truth. Audio paths
+are relative to the manifest. Keep IDs stable for updates; all IDs use the `example-`
+prefix to avoid collisions with the existing catalog. A course manifest contains its
+**complete ordered list** of meditations, not an append operation.
+
+```json
+{
+  "course": {"id": "example-foundations", "title": "Awareness Foundations", "description": "A progressive practice."},
+  "meditations": [{
+    "id": "example-foundations-day-1",
+    "author": "Example Teacher",
+    "metadata": {
+      "suggestedTitle": "Day 1: Noticing",
+      "description": "Begin with body awareness.",
+      "themes": ["awareness", "grounding"],
+      "difficulty": "beginner",
+      "reflectionPrompts": ["What did you notice?"]
+    },
+    "sections": [{
+      "id": "example-foundations-day-1-intro",
+      "name": "Settling",
+      "function": "intro",
+      "transcript": "All right, let's go ahead and settle in.",
+      "audio": "day-1/001.mp3",
+      "startMs": 0,
+      "endMs": 42000,
+      "isRescue": false
+    }]
+  }],
+  "templates": []
+}
+```
+
+For standalone recordings omit `course`. For templates omit `course` and `meditations`,
+and put sections directly in `templates`. Template categories map to `intro`, `body`,
+`rescue`, `closing`; retain finer categories in the manifest. `isRescue: true` maps to
+`function: rescue`. Templates have a null `meditation_id`.
+
+```sh
+# Validates every file and measures actual MP3 durations; no network or credentials needed.
+python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --url https://PROJECT.supabase.co
+
+# After reviewing the exact target and content, publish the same manifest:
+python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --live
+```
+
+The dry run prints the exact catalog rows. The live run creates `example-content` as a
+public audio bucket if missing (override with `--bucket`), uploads hash-addressed MP3s,
+and atomically upserts `meditations`, `chunks`, and `courses` using `psql`. Re-running
+with stable IDs updates the same content and removes obsolete sections only for included
+meditations. Removing a meditation from a course removes its membership, not its catalog
+entry. Templates absent from a later manifest are not deleted. Failed database writes
+roll back together; uploaded files may remain unreferenced and can be reused on retry.
+
+**Catalog limits:** the existing schema has no draft flag or product-specific visibility.
+Drafts stay local. `--live` makes catalog rows readable to all authenticated users of the
+shared backend, and audio URLs are public. This does not add a Example app UI or filter.
+Meditation descriptions, difficulty, reflection prompts, per-section tags, names, template
+categories, and pacing/trim/split decisions remain in the local manifest because the
+current tables have no columns for them. Durations are measured and rounded to integer
+seconds to match the existing schema; spoken duration is not the intended session length.
+Do not claim those editorial fields or silence scheduling are available in the app.
+
+## Checks
+
+```sh
+python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py'
+```
+
+Tests use synthetic audio and mocked ElevenLabs/Storage; they make no paid API calls.
+The optional database integration check starts and stops a disposable local PostgreSQL
+instance from the actual catalog table definitions. Put a full PostgreSQL installation
+(not just libpq clients) on PATH, then run:
+
+```sh
+RUN_POSTGRES_TESTS=1 python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py'
+```
+
+On Homebrew with PostgreSQL 17, prefix with `PATH="/opt/homebrew/opt/postgresql@17/bin:$PATH"`.
+No production database is contacted by these tests.
