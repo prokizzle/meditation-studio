@@ -44,7 +44,16 @@ in the manifest; the current catalog does not automatically apply those notes.
 `transcribe.py recording.mp3 -o transcript.json` uses Scribe v2. Outputs and VAD
 boundaries use milliseconds. [ElevenLabs word timestamps](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 arrive in seconds and are converted before grouping. `vad.py recording.mp3 -o vad.json`
-is optional and downloads Silero VAD through Torch Hub on first use.
+is optional. It decodes, downmixes and resamples the recording to 16 kHz mono with the
+system `ffmpeg`, then runs Silero VAD from the `silero-vad` PyPI package pinned in
+`requirements.txt`. Nothing is downloaded from GitHub at run time, and neither `torchaudio`
+nor TorchCodec is used, so no `DYLD_*` library path is needed. Keep `silero-vad` installed
+**without extras**: `silero-vad[audio]` and `silero-vad[all]` pull `torchaudio<2.10` and
+`torchcodec` back in. PyTorch may print two harmless warnings on stderr: "Failed to
+initialize NumPy", since NumPy is not a dependency, and a `FutureWarning` that
+`torch.jit.load` is deprecated, which is how `silero-vad` 6.2.3 loads its model. That
+deprecation is why `requirements.txt` caps `torch` below 2.15. If `ffmpeg` is missing, `vad.py` exits with an install hint;
+the process-meditation skill's `--skip-vad` skips this step.
 
 ## Manifest and publishing
 
@@ -118,6 +127,10 @@ python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py'
 ```
 
 Tests use synthetic audio and mocked ElevenLabs/Storage; they make no paid API calls.
+Run them with `tools/meditation-pipeline/.venv/bin/python` to include the VAD end-to-end
+checks, which decode generated audio with the real `ffmpeg` and run the real Silero model
+(speech synthesized with macOS `say` where available). Under a Python without `torch` and
+`silero-vad`, or without `ffmpeg`, those checks are skipped and the mocked VAD tests still run.
 The optional database integration check starts and stops a disposable local PostgreSQL
 instance from the actual catalog table definitions. Put a full PostgreSQL installation
 (not just libpq clients) on PATH, then run:
