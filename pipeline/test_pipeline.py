@@ -157,7 +157,7 @@ class PipelineTest(unittest.TestCase):
             rows, uploads = publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
 
             with patch.dict(os.environ, {"DATABASE_URL": "postgres://admin:secretpass@db.prod.io/live", "SUPABASE_SERVICE_ROLE_KEY": "key"}), \
-                 patch.object(publish, "request", return_value=b'[{"id":"example-content","public":true}]'), \
+                 patch.object(publish, "request", return_value=b'[{"id":"example-content","public":false}]'), \
                  patch("publish.subprocess.run") as mock_run:
                 # First call (connection test) succeeds, second call (SQL) fails
                 mock_run.side_effect = [None, subprocess.CalledProcessError(1, "psql")]
@@ -293,7 +293,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Dry run only", result.stdout)
 
-    def test_manifest_mapping_validation_and_private_bucket(self):
+    def test_manifest_mapping_validation_and_bucket_must_be_private(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
             directory = Path(tmp)
             (directory / "001.mp3").write_bytes(b"test")
@@ -307,12 +307,20 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(len(uploads), 1)
             self.assertEqual(rows["courses"][0]["meditation_ids"], ["example-test-day-1"])
             self.assertEqual(publish.sql_for(rows), publish.sql_for(copy.deepcopy(rows)))
-            with patch.dict(os.environ, {"DATABASE_URL": "postgres://localhost/test", "SUPABASE_SERVICE_ROLE_KEY": "fake"}), \
-                 patch.object(publish.subprocess, "run"), \
-                 patch.object(publish, "request", return_value=b'[{"id":"example-content","public":false}]') as request:
-                with self.assertRaisesRegex(ValueError, "private bucket"):
-                    publish.publish(rows, uploads, "https://example.supabase.co", "example-content")
-                self.assertEqual(request.call_count, 1)
+            # SAT-126 PR 2: rows name the private object; the app signs it before playing.
+            for row in rows["chunks"]:
+                self.assertRegex(row["audio_url"], r"^storage://example-content/example/[0-9a-f]{64}\.mp3$")
+                self.assertNotIn("/object/public/", row["audio_url"])
+            for answer, message in ((b'[{"id":"example-content","public":true}]', "public"),
+                                    (b'[]', "migration")):
+                with patch.dict(os.environ, {"DATABASE_URL": "postgres://localhost/test", "SUPABASE_SERVICE_ROLE_KEY": "fake"}), \
+                     patch.object(publish.subprocess, "run"), \
+                     patch.object(publish, "request", return_value=answer) as request:
+                    # A public bucket would serve drafts to anyone; a missing one means the
+                    # migration that creates it (with its read policy) has not run. Never create one.
+                    with self.assertRaisesRegex(ValueError, message):
+                        publish.publish(rows, uploads, "https://example.supabase.co", "example-content")
+                    self.assertEqual(request.call_count, 1)
             manifest["templates"][0]["id"] = "example-test-intro"
             with self.assertRaisesRegex(ValueError, "Duplicate"):
                 publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
@@ -417,7 +425,7 @@ class PipelineTest(unittest.TestCase):
                 "DATABASE_URL": "postgres://alice:secret@db.example.com:6543/mydb",
                 "SUPABASE_SERVICE_ROLE_KEY": "fake",
             }), \
-                 patch.object(publish, "request", return_value=b'[{"id":"example-content","public":true}]'), \
+                 patch.object(publish, "request", return_value=b'[{"id":"example-content","public":false}]'), \
                  patch.object(publish.subprocess, "run", side_effect=fake_run):
                 publish.publish(rows, uploads, "https://example.supabase.co", "example-content")
 

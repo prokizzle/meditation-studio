@@ -69,7 +69,7 @@ def prepare(manifest, directory, url, bucket):
             path = (directory / section["audio"]).resolve()
             # resolve() collapses '..' and symlinks; require the result to still be
             # inside the manifest's own directory before it is read, hashed, or
-            # uploaded (a live publish uploads to a public bucket).
+            # uploaded (a live publish uploads to the shared catalog's bucket).
             if not path.is_relative_to(directory):
                 raise ValueError(f"Audio path escapes manifest directory: {section['audio']}")
             if path.suffix.lower() != ".mp3" or not path.is_file():
@@ -80,7 +80,9 @@ def prepare(manifest, directory, url, bucket):
             rows["chunks"].append({
                 "id": chunk_id, "meditation_id": meditation_id, "order_index": i,
                 "function": function, "text": required_text(section["transcript"]),
-                "audio_url": f"{url}/storage/v1/object/public/{bucket}/{key}",
+                # The bucket is private (SAT-126 PR 2): rows name the object, and the app signs
+                # it for a reader the catalog's read policy lets through.
+                "audio_url": f"storage://{bucket}/{key}",
                 "duration": duration(path),
                 "status": "draft", "reviewed_by": None,
             })
@@ -117,6 +119,8 @@ def prepare(manifest, directory, url, bucket):
 # unprefixed BecomingOne catalog tables. Named here once so the record-type keys used
 # throughout this module ("meditations", "chunks", "courses") stay readable while the
 # SQL always targets the real, prefixed tables.
+EXAMPLE_BUCKET = "example-content"
+
 EXAMPLE_TABLES = {
     "meditations": "example_meditations",
     "chunks": "example_chunks",
@@ -309,13 +313,12 @@ def publish(rows, uploads, url, bucket, replace_published=False):
     env = psql_env(database)
     buckets = json.loads(request(f"{url}/storage/v1/bucket", key))
     info = next((item for item in buckets if item["id"] == bucket), None)
+    # The bucket and its read policy come from the migration *_example_private_audio.sql. Creating
+    # one here would skip that policy; a public one would serve drafts to anyone with a URL.
     if info is None:
-        request(f"{url}/storage/v1/bucket", key, "POST", json.dumps({
-            "id": bucket, "name": bucket, "public": True,
-            "allowed_mime_types": ["audio/mpeg"],
-        }).encode())
-    elif info.get("public") is not True:
-        raise ValueError("Publishing needs a public content bucket; will not change an existing private bucket")
+        raise ValueError(f"Bucket {bucket} does not exist: apply the Example private-audio migration first")
+    if info.get("public") is not False:
+        raise ValueError(f"Bucket {bucket} is public; Example audio must be in a private bucket")
     for name, path in uploads.items():
         request(f"{url}/storage/v1/object/{quote(bucket)}/{name}", key, "POST", path.read_bytes(), "audio/mpeg")
     # Hash-addressed audio never overwrites a previous edition. Failed SQL may leave
@@ -327,7 +330,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("manifest", type=Path, nargs="?")
     parser.add_argument("--url", default=os.environ.get("SUPABASE_URL"), required=False)
-    parser.add_argument("--bucket", default="example-content")
+    # Fixed: the read policy in *_example_private_audio.sql covers this bucket only.
+    parser.add_argument("--bucket", default=EXAMPLE_BUCKET, choices=[EXAMPLE_BUCKET])
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--promote", nargs="+", metavar="ID", help="publish these ids (a course brings its meditations and their chunks)")
     parser.add_argument("--unpublish", nargs="+", metavar="ID", help="take these ids back to draft")
@@ -345,8 +349,6 @@ def main():
         parser.error("Set SUPABASE_URL or --url to the target project's origin")
     if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
         parser.error("Remote Supabase URLs must use HTTPS")
-    if not re.fullmatch(r"[a-z0-9-]+", args.bucket):
-        parser.error("Invalid bucket name")
     if args.promote or args.unpublish:
         ids, status = (args.promote, "published") if args.promote else (args.unpublish, "draft")
         sql = status_sql(ids, status, args.reviewed_by)

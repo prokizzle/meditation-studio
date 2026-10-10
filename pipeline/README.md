@@ -108,9 +108,8 @@ python3 tools/meditation-pipeline/publish.py --promote example-<course-id> --rev
 python3 tools/meditation-pipeline/publish.py --unpublish example-<course-id> --live
 ```
 
-The dry run prints the exact catalog rows. The live run creates `example-content` as a
-public audio bucket if missing (override with `--bucket`), uploads hash-addressed MP3s,
-and atomically upserts `meditations`, `chunks`, and `courses` using `psql`. Re-running
+The dry run prints the exact catalog rows. The live run uploads hash-addressed MP3s to the
+private `example-content` bucket and atomically upserts `meditations`, `chunks`, and `courses` using `psql`. Re-running
 with stable IDs updates the same content and removes obsolete sections only for included
 meditations. Removing a meditation from a course removes its membership, not its catalog
 entry. Templates absent from a later manifest are not deleted. Failed database writes
@@ -124,7 +123,13 @@ at commit, a published course with a draft meditation and a published meditation
 section, so promote a course, not its parts. `--live` refuses to rewrite content that is already
 published unless `--replace-published` is given, which takes it back to draft. Without Postgres
 error output, look for `example_live_content`, `example_publish_order` or `example_unknown_id`.
-Audio URLs are still public objects: the draft stage hides catalog rows, not files.
+
+**Private audio (SAT-126 PR 2):** `example-content` is a private bucket created by the migration
+`*_example_private_audio.sql`, with the read policy that lets a signed-in reader sign an object
+only when a catalog row they can read names it; drafts' audio therefore reaches reviewers only.
+Rows store `storage://example-content/example/<sha256>.mp3`, never a public URL, and the app signs
+each object for six hours. The publisher refuses a missing or public bucket and never creates
+one. A URL signed before an unpublish keeps working until it expires.
 
 **Catalog limits:** the tables have no product-specific visibility beyond the `example_` prefix.
 Meditation descriptions, difficulty, reflection prompts, per-section tags, names, template
