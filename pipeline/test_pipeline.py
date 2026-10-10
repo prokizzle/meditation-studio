@@ -218,6 +218,81 @@ class PipelineTest(unittest.TestCase):
             for unprefixed in ("public.meditations", "public.chunks", "public.courses"):
                 self.assertNotIn(unprefixed, sql)
 
+    # SAT-126: --live writes drafts. Listeners read published rows only; --promote publishes.
+    def test_live_writes_drafts_and_never_sets_published_at(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
+            directory = Path(tmp)
+            (directory / "001.mp3").write_bytes(b"test")
+            rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
+            for table in ("meditations", "chunks", "courses"):
+                self.assertTrue(all(row["status"] == "draft" for row in rows[table]), table)
+                # A rewrite of reviewed content is a new draft: the old reviewer no longer vouches for it.
+                self.assertTrue(all("reviewed_by" in row and row["reviewed_by"] is None for row in rows[table]), table)
+            self.assertNotIn("published_at", rows["courses"][0])
+            self.assertNotIn("published_at", publish.sql_for(rows))
+
+    def test_live_refuses_to_overwrite_published_content_unless_told(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
+            directory = Path(tmp)
+            (directory / "001.mp3").write_bytes(b"test")
+            rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
+            guarded = publish.sql_for(rows)
+            self.assertIn("example_live_content", guarded)
+            self.assertIn("'example-test-day-1'", guarded)
+            self.assertNotIn("example_live_content", publish.sql_for(rows, replace_published=True))
+
+    def test_live_guard_locks_the_rows_it_checks_before_checking_them(self):
+        # A --promote committing between the check and the upsert would be overwritten as a draft.
+        # So the rows are locked first, table by table in status_sql's UPDATE order, by id.
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
+            directory = Path(tmp)
+            (directory / "001.mp3").write_bytes(b"test")
+            rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
+            sql = publish.sql_for(rows)
+            locks = [sql.index(f"FROM public.example_{t} WHERE id IN (") for t in ("chunks", "meditations", "courses")]
+            self.assertEqual(locks, sorted(locks))
+            self.assertLess(locks[-1], sql.index("example_live_content"))
+            self.assertEqual(sql.count("ORDER BY id FOR UPDATE"), 3)
+            update_order = [publish.status_sql(["example-test"], "draft", None).index(f"UPDATE public.example_{t}")
+                            for t in ("chunks", "meditations", "courses")]
+            self.assertEqual(update_order, sorted(update_order))
+
+    def test_promote_and_unpublish_sql(self):
+        sql = publish.status_sql(["example-test"], "published", "Nick and Reviewer")
+        self.assertTrue(sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;"))
+        # A course brings its meditations, and a meditation its chunks.
+        self.assertIn("unnest(c.meditation_ids)", sql)
+        self.assertIn("c.meditation_id IN (SELECT id FROM pg_temp._example_ids)", sql)
+        self.assertIn("example_unknown_id", sql)
+        # The reviewer's name is data, never SQL.
+        self.assertNotIn("Nick and Reviewer", sql)
+        self.assertIn("Nick and Reviewer".encode().hex(), sql)
+        self.assertIn("coalesce(published_at, now())", sql)
+        draft = publish.status_sql(["example-test"], "draft", None)
+        self.assertIn("status = 'draft', reviewed_by = NULL", draft)
+        with self.assertRaisesRegex(ValueError, "reviewed-by"):
+            publish.status_sql(["example-test"], "published", "  ")
+        with self.assertRaises(ValueError):
+            publish.status_sql(["../escape"], "published", "Nick")
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            publish.status_sql([], "draft", None)
+
+    def test_promote_cli_needs_a_reviewer_and_no_manifest(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")}
+        def run(*args):
+            return subprocess.run([sys.executable, str(HERE / "publish.py"), *args], capture_output=True, text=True, env=env)
+        result = run("--promote", "example-test", "--url", "https://example.supabase.co")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--reviewed-by", result.stderr)
+        result = run("manifest.json", "--promote", "example-test", "--reviewed-by", "Nick", "--url", "https://example.supabase.co")
+        self.assertNotEqual(result.returncode, 0)
+        result = run("--promote", "example-test", "--unpublish", "example-other", "--url", "https://example.supabase.co")
+        self.assertNotEqual(result.returncode, 0)
+        # Without --live it is a dry run that prints the SQL and touches nothing.
+        result = run("--promote", "example-test", "--reviewed-by", "Nick", "--url", "https://example.supabase.co")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Dry run only", result.stdout)
+
     def test_manifest_mapping_validation_and_private_bucket(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
             directory = Path(tmp)
@@ -281,6 +356,10 @@ class PipelineTest(unittest.TestCase):
                     return subprocess.run(["psql", "-X", "-h", tmp, "-d", "postgres", "-At", "-v", "ON_ERROR_STOP=1"], input=text, text=True, check=check, capture_output=True)
                 schema = (HERE.parents[1] / "backend/supabase/migrations/20260913000002_example_awareness_catalog.sql").read_text()
                 sql(schema.split('-- Per-user tables.')[0].rsplit('-- ---------------------------------------------------------------------------', 1)[0])
+                # SAT-126's status and reviewed_by columns (the rest of that migration needs Supabase's
+                # auth and private schemas; the Supabase stack check covers it).
+                sql("".join(f"alter table {t} add column status text not null default 'draft' check (status in ('draft','published')), add column reviewed_by text;"
+                            for t in ("example_meditations", "example_chunks", "example_courses")))
                 (directory / "001.mp3").write_bytes(b"test")
                 with patch.object(publish, "duration", return_value=3):
                     rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")

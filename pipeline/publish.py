@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Prepare or publish a Example content manifest to the existing Supabase catalog.
+"""Prepare, publish as drafts, or promote Example content in the Supabase catalog (SAT-126).
 
-Dry run: python3 publish.py manifest.json --url https://PROJECT.supabase.co
-Live:    python3 publish.py manifest.json --url https://PROJECT.supabase.co --live
-Requires psql, DATABASE_URL and SUPABASE_SERVICE_ROLE_KEY only for --live.
+Dry run:   python3 publish.py manifest.json --url https://PROJECT.supabase.co
+Drafts:    python3 publish.py manifest.json --url https://PROJECT.supabase.co --live
+Promote:   python3 publish.py --promote example-course-id --reviewed-by "Nick, Reviewer" --url ... --live
+Unpublish: python3 publish.py --unpublish example-course-id --url ... --live
+--live writes drafts only: listed reviewers hear them in the app, listeners do not, until --promote
+publishes them. Without --live every mode is a dry run that prints what it would do.
+Requires psql and DATABASE_URL for --live, and SUPABASE_SERVICE_ROLE_KEY to upload a manifest's audio.
 """
 import argparse
 import hashlib
@@ -78,6 +82,7 @@ def prepare(manifest, directory, url, bucket):
                 "function": function, "text": required_text(section["transcript"]),
                 "audio_url": f"{url}/storage/v1/object/public/{bucket}/{key}",
                 "duration": duration(path),
+                "status": "draft", "reviewed_by": None,
             })
 
     for meditation in manifest.get("meditations", []):
@@ -89,6 +94,7 @@ def prepare(manifest, directory, url, bucket):
             "theme": ", ".join(metadata.get("themes", [])), "has_chunks": True,
             "duration": sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid),
             "author": required_text(meditation.get("author", "Example Teacher")),
+            "status": "draft", "reviewed_by": None,
         })
     if manifest.get("templates"):
         chunks(manifest["templates"], None)
@@ -101,6 +107,7 @@ def prepare(manifest, directory, url, bucket):
         rows["courses"].append({
             "id": unique(course["id"]), "title": required_text(course["title"]),
             "description": course.get("description", ""), "meditation_ids": mids,
+            "status": "draft", "reviewed_by": None,
         })
     return rows, uploads
 
@@ -117,9 +124,31 @@ EXAMPLE_TABLES = {
 }
 
 
-def sql_for(rows):
-    """One transaction, stable IDs, and replacement of this bundle's section lists."""
+def sql_for(rows, replace_published=False):
+    """One transaction, stable IDs, and replacement of this bundle's section lists.
+
+    Every row is written as a draft (SAT-126). Rewriting a row that is already published would take
+    it, and the course it is in, back to draft, so that is refused unless replace_published says the
+    producer means it; the publish-order checks then fail the commit if another published course
+    still holds a meditation that went back to draft.
+    """
     statements = ["BEGIN;", "SET LOCAL standard_conforming_strings = on;"]
+    if not replace_published:
+        ids = [row["id"] for table in ("meditations", "chunks", "courses") for row in rows[table]]
+        listed = ", ".join(f"'{identifier(i)}'" for i in ids)
+        # Lock the rows before checking them: a --promote committing between the check and the
+        # upsert below would otherwise be overwritten as a draft. Tables in status_sql's UPDATE
+        # order and rows by id, so a concurrent promote and this run queue rather than deadlock.
+        for table in ("chunks", "meditations", "courses"):
+            statements.append(
+                f"SELECT 1 FROM public.{EXAMPLE_TABLES[table]} WHERE id IN ({listed}) ORDER BY id FOR UPDATE;")
+        statements.append(
+            "DO $$ BEGIN IF EXISTS ("
+            + " UNION ALL ".join(f"SELECT 1 FROM public.{EXAMPLE_TABLES[t]} WHERE status = 'published' AND id IN ({listed})"
+                                 for t in ("meditations", "chunks", "courses"))
+            + ") THEN RAISE EXCEPTION 'example_live_content' USING DETAIL = "
+            "'This manifest rewrites published content. Unpublish it first, or pass --replace-published "
+            "to take it back to draft.'; END IF; END $$;")
     # Hex-encoded JSON keeps content out of SQL syntax (including psql metacommands).
     def records(table):
         encoded = json.dumps(rows[table], ensure_ascii=False).encode().hex()
@@ -131,13 +160,52 @@ def sql_for(rows):
         columns = list(rows[table][0])
         names = ", ".join(columns)
         updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != "id")
-        insert_names = names + (", published_at" if table == "courses" else "")
-        select_names = names + (", now()" if table == "courses" else "")
-        statements.append(f"INSERT INTO public.{EXAMPLE_TABLES[table]} ({insert_names}) SELECT {select_names} FROM {records(table)} ON CONFLICT (id) DO UPDATE SET {updates};")
+        statements.append(f"INSERT INTO public.{EXAMPLE_TABLES[table]} ({names}) SELECT {names} FROM {records(table)} ON CONFLICT (id) DO UPDATE SET {updates};")
     if rows["meditations"]:
         statements.append(f"DELETE FROM public.{EXAMPLE_TABLES['chunks']} WHERE meditation_id IN (SELECT id FROM {records('meditations')}) AND id NOT IN (SELECT id FROM {records('chunks')});")
     statements.append("COMMIT;")
     return "\n".join(statements) + "\n"
+
+
+def status_sql(ids, status, reviewed_by):
+    """Promote (status 'published') or unpublish (status 'draft') content, in one transaction.
+
+    A course brings the meditations in it, and a meditation its chunks; a template chunk is named
+    on its own. An id that is in no table fails the whole transaction. Promoting records who
+    reviewed it and stamps a course's published_at the first time. The publish-order checks run at
+    COMMIT, so a meditation another published course still holds cannot be unpublished here.
+    """
+    if not ids:
+        raise ValueError("Name at least one content id")
+    listed = ", ".join(f"'{identifier(i)}'" for i in ids)
+    if status == "published":
+        if not isinstance(reviewed_by, str) or not reviewed_by.strip():
+            raise ValueError("Promoting needs --reviewed-by: who reviewed this content")
+        reviewer = f"convert_from(decode('{reviewed_by.strip().encode().hex()}', 'hex'), 'UTF8')"
+        assignment = f"status = 'published', reviewed_by = {reviewer}"
+    elif status == "draft":
+        assignment = "status = 'draft', reviewed_by = NULL"
+    else:
+        raise ValueError(f"Unknown status: {status}")
+    return "\n".join([
+        "BEGIN;",
+        f"CREATE TEMP TABLE _example_ids ON COMMIT DROP AS SELECT unnest(ARRAY[{listed}]::text[]) AS id;",
+        "DO $$ DECLARE v_missing text; BEGIN SELECT i.id INTO v_missing FROM pg_temp._example_ids i "
+        "WHERE NOT EXISTS (SELECT 1 FROM public.example_courses x WHERE x.id = i.id) "
+        "AND NOT EXISTS (SELECT 1 FROM public.example_meditations x WHERE x.id = i.id) "
+        "AND NOT EXISTS (SELECT 1 FROM public.example_chunks x WHERE x.id = i.id) LIMIT 1; "
+        "IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'example_unknown_id' USING DETAIL = v_missing; END IF; END $$;",
+        "INSERT INTO pg_temp._example_ids SELECT unnest(c.meditation_ids) FROM public.example_courses c "
+        "WHERE c.id IN (SELECT id FROM pg_temp._example_ids);",
+        "INSERT INTO pg_temp._example_ids SELECT c.id FROM public.example_chunks c "
+        "WHERE c.meditation_id IN (SELECT id FROM pg_temp._example_ids);",
+        f"UPDATE public.example_chunks SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids);",
+        f"UPDATE public.example_meditations SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids);",
+        f"UPDATE public.example_courses SET {assignment}"
+        + (", published_at = coalesce(published_at, now())" if status == "published" else "")
+        + " WHERE id IN (SELECT id FROM pg_temp._example_ids);",
+        "COMMIT;",
+    ]) + "\n"
 
 
 def request(url, key, method="GET", body=None, content_type="application/json"):
@@ -200,11 +268,8 @@ def pg_env(database_url):
     return env
 
 
-def publish(rows, uploads, url, bucket):
-    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
-    database = os.environ.get("DATABASE_URL")
-    if not key or not database:
-        raise ValueError("--live requires SUPABASE_SERVICE_ROLE_KEY and DATABASE_URL")
+def psql_env(database):
+    """The child environment psql runs in: discrete PG* variables, never the URI or the key."""
     # Never pass raw DATABASE_URL in env to subprocess; extract only what psql needs.
     try:
         pg = pg_env(database)
@@ -212,11 +277,36 @@ def publish(rows, uploads, url, bucket):
         raise ValueError(f"Failed to parse DATABASE_URL: {redact_url(database)}") from e
     env = {k: v for k, v in os.environ.items() if not k.startswith("PG") and k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")}
     env.update(pg)
-    # Fail before uploading if psql/DB credentials are unavailable. No secret CLI args.
+    # Fail before anything else if psql/DB credentials are unavailable. No secret CLI args.
     try:
         subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-c", "SELECT 1"], env=env, check=True, capture_output=True)
     except subprocess.CalledProcessError as e:
         raise ValueError(f"Database connection failed at {redact_url(database)}") from e
+    return env
+
+
+def run_sql(sql, env, database):
+    try:
+        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1"], input=sql, text=True, env=env, check=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or "").strip().splitlines()
+        reason = next((line for line in detail if "example_" in line), "")
+        raise ValueError(f"SQL publish failed at {redact_url(database)}" + (f": {reason}" if reason else "")) from e
+
+
+def change_status(ids, status, reviewed_by):
+    database = os.environ.get("DATABASE_URL")
+    if not database:
+        raise ValueError("--live requires DATABASE_URL")
+    run_sql(status_sql(ids, status, reviewed_by), psql_env(database), database)
+
+
+def publish(rows, uploads, url, bucket, replace_published=False):
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    database = os.environ.get("DATABASE_URL")
+    if not key or not database:
+        raise ValueError("--live requires SUPABASE_SERVICE_ROLE_KEY and DATABASE_URL")
+    env = psql_env(database)
     buckets = json.loads(request(f"{url}/storage/v1/bucket", key))
     info = next((item for item in buckets if item["id"] == bucket), None)
     if info is None:
@@ -230,19 +320,25 @@ def publish(rows, uploads, url, bucket):
         request(f"{url}/storage/v1/object/{quote(bucket)}/{name}", key, "POST", path.read_bytes(), "audio/mpeg")
     # Hash-addressed audio never overwrites a previous edition. Failed SQL may leave
     # unreferenced audio; retry the same manifest to finish, without deleting assets.
-    try:
-        subprocess.run(["psql", "-X", "-v", "ON_ERROR_STOP=1"], input=sql_for(rows), text=True, env=env, check=True, capture_output=True)
-    except subprocess.CalledProcessError as e:
-        raise ValueError(f"SQL publish failed at {redact_url(database)}") from e
+    run_sql(sql_for(rows, replace_published), env, database)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("manifest", type=Path, nargs="?")
     parser.add_argument("--url", default=os.environ.get("SUPABASE_URL"), required=False)
     parser.add_argument("--bucket", default="example-content")
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--promote", nargs="+", metavar="ID", help="publish these ids (a course brings its meditations and their chunks)")
+    parser.add_argument("--unpublish", nargs="+", metavar="ID", help="take these ids back to draft")
+    parser.add_argument("--reviewed-by", help="who reviewed the content being promoted")
+    parser.add_argument("--replace-published", action="store_true", help="let a manifest take published content back to draft")
     args = parser.parse_args()
+    modes = [bool(args.manifest), bool(args.promote), bool(args.unpublish)]
+    if sum(modes) != 1:
+        parser.error("Give exactly one of: a manifest, --promote IDS, or --unpublish IDS")
+    if args.promote and not (args.reviewed_by or "").strip():
+        parser.error("--promote needs --reviewed-by: who reviewed this content")
     url = (args.url or "").rstrip("/")
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.path or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -251,14 +347,28 @@ def main():
         parser.error("Remote Supabase URLs must use HTTPS")
     if not re.fullmatch(r"[a-z0-9-]+", args.bucket):
         parser.error("Invalid bucket name")
+    if args.promote or args.unpublish:
+        ids, status = (args.promote, "published") if args.promote else (args.unpublish, "draft")
+        sql = status_sql(ids, status, args.reviewed_by)
+        print(json.dumps({"target": url, "live": args.live, "status": status, "ids": ids,
+                          "reviewed_by": args.reviewed_by}, indent=2))
+        if args.live:
+            change_status(ids, status, args.reviewed_by)
+            print("Published: listeners can now hear it." if status == "published"
+                  else "Back to draft: only listed reviewers can hear it.")
+        else:
+            print(sql)
+            print("Dry run only. --live applies it.")
+        return
     manifest = json.loads(args.manifest.read_text())
     rows, uploads = prepare(manifest, args.manifest.resolve().parent, url, args.bucket)
     print(json.dumps({"target": url, "bucket": args.bucket, "live": args.live, "rows": rows}, indent=2))
     if args.live:
-        publish(rows, uploads, url, args.bucket)
-        print("Published to Supabase; catalog content is visible to all signed-in users.")
+        publish(rows, uploads, url, args.bucket, args.replace_published)
+        print("Written as drafts: listed reviewers can hear them in the app; listeners cannot until "
+              "--promote publishes them.")
     else:
-        print("Dry run only. Local manifest is the draft; --live publishes to the shared catalog.")
+        print("Dry run only. --live writes the manifest as drafts; --promote publishes after review.")
 
 
 if __name__ == "__main__":

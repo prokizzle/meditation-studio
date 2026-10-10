@@ -99,8 +99,13 @@ and put sections directly in `templates`. Template categories map to `intro`, `b
 # Validates every file and measures actual MP3 durations; no network or credentials needed.
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --url https://PROJECT.supabase.co
 
-# After reviewing the exact target and content, publish the same manifest:
+# After reviewing the exact target and content, write the same manifest as drafts:
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --live
+
+# After Nick and the teacher have heard the drafts in the app, publish them (a course brings its
+# meditations, a meditation its sections), or take published content back to draft:
+python3 tools/meditation-pipeline/publish.py --promote example-<course-id> --reviewed-by "<who reviewed>" --live
+python3 tools/meditation-pipeline/publish.py --unpublish example-<course-id> --live
 ```
 
 The dry run prints the exact catalog rows. The live run creates `example-content` as a
@@ -111,9 +116,17 @@ meditations. Removing a meditation from a course removes its membership, not its
 entry. Templates absent from a later manifest are not deleted. Failed database writes
 roll back together; uploaded files may remain unreferenced and can be reused on retry.
 
-**Catalog limits:** the existing schema has no draft flag or product-specific visibility.
-Drafts stay local. `--live` makes catalog rows readable to all authenticated users of the
-shared backend, and audio URLs are public. This does not add a Example app UI or filter.
+**Draft stage (SAT-126):** `--live` writes every row as a `draft`. Drafts are readable only by
+accounts listed in `example_content_reviewers` (service-role only), who hear them in the Example
+app as they will ship; other listeners read `published` rows only. `--promote ... --reviewed-by`
+publishes, recording who reviewed; `--unpublish` returns content to draft. The database refuses,
+at commit, a published course with a draft meditation and a published meditation with a draft
+section, so promote a course, not its parts. `--live` refuses to rewrite content that is already
+published unless `--replace-published` is given, which takes it back to draft. Without Postgres
+error output, look for `example_live_content`, `example_publish_order` or `example_unknown_id`.
+Audio URLs are still public objects: the draft stage hides catalog rows, not files.
+
+**Catalog limits:** the tables have no product-specific visibility beyond the `example_` prefix.
 Meditation descriptions, difficulty, reflection prompts, per-section tags, names, template
 categories, and pacing/trim/split decisions remain in the local manifest because the
 current tables have no columns for them. Durations are measured and rounded to integer
