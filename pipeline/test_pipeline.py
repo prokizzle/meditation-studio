@@ -368,6 +368,15 @@ class PipelineTest(unittest.TestCase):
                 # auth and private schemas; the Supabase stack check covers it).
                 sql("".join(f"alter table {t} add column status text not null default 'draft' check (status in ('draft','published')), add column reviewed_by text;"
                             for t in ("example_meditations", "example_chunks", "example_courses")))
+                # SAT-124's tenant, source and chunk tag columns (checks and rules: the Supabase stack check).
+                sql("".join(f"alter table {t} add column tenant text not null default 'example';"
+                            for t in ("example_meditations", "example_chunks", "example_courses"))
+                    + "alter table example_meditations add column source text not null default 'recorded';"
+                    + "alter table example_chunks add column source text not null default 'recorded', "
+                      "add column phase text, add column themes text[] not null default '{}', "
+                      "add column depth text not null default 'standard', add column wrap_group text, "
+                      "add column wrap_role text, add column stretchable boolean not null default false, "
+                      "add column course_only boolean not null default false, add column health_flag text;")
                 (directory / "001.mp3").write_bytes(b"test")
                 with patch.object(publish, "duration", return_value=3):
                     rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
@@ -448,6 +457,138 @@ class PipelineTest(unittest.TestCase):
         self.assertNotIn("user", publish.redact_url("postgres://user:password@"))
         self.assertEqual(publish.redact_url("postgres://user@"), "postgres://<invalid host>")
         self.assertNotIn("user", publish.redact_url("postgres://user@"))
+
+
+class ChunkTagTest(unittest.TestCase):
+    """SAT-124: Studio's chunk tags reach the catalog columns, and bad values stop before upload."""
+
+    def prepare(self, manifest):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
+            directory = Path(tmp)
+            (directory / "001.mp3").write_bytes(b"test")
+            (directory / "002.mp3").write_bytes(b"test2")
+            return publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")[0]
+
+    def wrapped(self):
+        manifest = bundle()
+        sections = []
+        for i, (role, depth) in enumerate([("check_in", "standard"), ("permission", "standard"),
+                                           ("deeper", "deeper"), ("grounding", "standard")]):
+            sections.append({"id": f"example-test-w{i}", "function": "body", "audio": "001.mp3",
+                             "transcript": "Synthetic.", "depth": depth, "wrapGroup": "w1", "wrapRole": role})
+        manifest["meditations"][0]["sections"] = sections
+        return manifest
+
+    def test_untagged_sections_take_the_defaults(self):
+        rows = self.prepare(bundle())
+        chunk = rows["chunks"][0]
+        self.assertEqual({k: chunk[k] for k in ("tenant", "source", "phase", "themes", "depth", "wrap_group",
+                                                "wrap_role", "stretchable", "course_only", "health_flag")},
+                         {"tenant": "example", "source": "recorded", "phase": None, "themes": [], "depth": "standard",
+                          "wrap_group": None, "wrap_role": None, "stretchable": False, "course_only": False,
+                          "health_flag": None})
+        self.assertEqual(rows["meditations"][0]["tenant"], "example")
+        self.assertEqual(rows["meditations"][0]["source"], "recorded")
+        self.assertEqual(rows["courses"][0]["tenant"], "example")
+
+    def test_section_tags_map_to_columns(self):
+        manifest = bundle()
+        manifest["meditations"][0]["sections"][0].update({
+            "phase": "settling", "themes": ["breath", "body"], "stretchable": True,
+            "courseOnly": True, "healthFlag": "topic", "source": "recorded"})
+        chunk = self.prepare(manifest)["chunks"][0]
+        self.assertEqual((chunk["phase"], chunk["themes"], chunk["stretchable"], chunk["course_only"], chunk["health_flag"]),
+                         ("settling", ["breath", "body"], True, True, "topic"))
+
+    def test_a_wrapped_deeper_chunk_is_accepted(self):
+        chunks = self.prepare(self.wrapped())["chunks"]
+        self.assertEqual([c["wrap_role"] for c in chunks], ["check_in", "permission", "deeper", "grounding"])
+        self.assertEqual(chunks[2]["depth"], "deeper")
+
+    def test_manifest_level_source_and_tenant(self):
+        manifest = bundle()
+        manifest["tenant"] = "example"
+        manifest["source"] = "ai_voice"
+        rows = self.prepare(manifest)
+        self.assertEqual(rows["chunks"][0]["source"], "ai_voice")
+        self.assertEqual(rows["meditations"][0]["source"], "ai_voice")
+
+    def second_meditation(self, **fields):
+        return {"id": "example-test-day-2", "metadata": {"suggestedTitle": "Second practice"},
+                "sections": [{"id": "example-test-day-2-body", "function": "body", "audio": "002.mp3",
+                              "transcript": "Synthetic."}], **fields}
+
+    def test_a_meditation_source_overrides_the_bundle_default(self):
+        manifest = bundle()
+        del manifest["course"]
+        manifest["meditations"][0]["source"] = "ai_voice"
+        manifest["meditations"].append(self.second_meditation())
+        rows = self.prepare(manifest)
+        self.assertEqual({m["id"]: m["source"] for m in rows["meditations"]},
+                         {"example-test-day-1": "ai_voice", "example-test-day-2": "recorded"})
+        # A meditation's untagged sections take its source, not the bundle's.
+        self.assertEqual({c["id"]: c["source"] for c in rows["chunks"]},
+                         {"example-test-intro": "ai_voice", "example-test-day-2-body": "recorded"})
+
+    def test_a_course_cannot_hold_an_ai_voiced_meditation_among_recorded_ones(self):
+        manifest = bundle()
+        manifest["meditations"].append(self.second_meditation(source="ai_voice"))
+        with self.assertRaisesRegex(ValueError, "mix"):
+            self.prepare(manifest)
+
+    def test_bad_meditation_source_fails_before_any_upload(self):
+        manifest = bundle()
+        manifest["meditations"][0]["source"] = "cloned"
+        with self.assertRaisesRegex(ValueError, "source"):
+            self.prepare(manifest)
+
+    def test_bad_tags_fail_before_any_upload(self):
+        cases = [
+            ({"source": "cloned"}, "source"),
+            ({"depth": "deepest"}, "depth"),
+            ({"healthFlag": "maybe"}, "health"),
+            ({"phase": "Opening Part"}, "phase"),
+            ({"themes": "breath"}, "themes"),
+            ({"themes": [None]}, "themes"),
+            ({"themes": [""]}, "themes"),
+            ({"themes": ["breath", "  "]}, "themes"),
+            ({"themes": ["Self Care"]}, "themes"),
+            ({"themes": ["self-care"]}, "themes"),
+            ({"stretchable": "yes"}, "stretchable"),
+            ({"courseOnly": 1}, "courseOnly"),
+            ({"wrapGroup": "w1"}, "wrap"),
+            ({"wrapGroup": "w1", "wrapRole": "aftercare"}, "wrap"),
+            ({"depth": "deeper"}, "wrap"),
+            ({"wrapGroup": "w1", "wrapRole": "deeper"}, "wrap"),
+        ]
+        for tags, message in cases:
+            with self.subTest(tags=tags):
+                manifest = bundle()
+                manifest["meditations"][0]["sections"][0].update(tags)
+                with self.assertRaisesRegex(ValueError, message):
+                    self.prepare(manifest)
+
+    def test_unwrapped_deeper_meditation_and_deeper_template_are_refused(self):
+        manifest = self.wrapped()
+        del manifest["meditations"][0]["sections"][3]
+        with self.assertRaisesRegex(ValueError, "wrapped"):
+            self.prepare(manifest)
+        manifest = bundle()
+        manifest["templates"] = [{"id": "example-test-tpl", "function": "body", "audio": "002.mp3",
+                                  "transcript": "Synthetic.", "depth": "deeper", "wrapGroup": "w1", "wrapRole": "deeper"}]
+        with self.assertRaisesRegex(ValueError, "template"):
+            self.prepare(manifest)
+
+    def test_tenant_and_mixed_sources(self):
+        manifest = bundle()
+        manifest["tenant"] = "Other Teacher"
+        with self.assertRaisesRegex(ValueError, "tenant"):
+            self.prepare(manifest)
+        manifest = bundle()
+        manifest["meditations"][0]["sections"].append({"id": "example-test-ai", "function": "body", "audio": "002.mp3",
+                                                       "transcript": "Synthetic.", "source": "ai_voice"})
+        with self.assertRaisesRegex(ValueError, "mix"):
+            self.prepare(manifest)
 
 
 if __name__ == "__main__":

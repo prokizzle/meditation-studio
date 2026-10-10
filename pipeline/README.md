@@ -95,6 +95,28 @@ and put sections directly in `templates`. Template categories map to `intro`, `b
 `rescue`, `closing`; retain finer categories in the manifest. `isRescue: true` maps to
 `function: rescue`. Templates have a null `meditation_id`.
 
+**Chunk tags (SAT-124).** Each section may carry Studio's tags (SAT-123); each maps to a
+`example_chunks` column and is checked before any upload, as the database checks it:
+
+| Section field | Column | Values (default) |
+|---|---|---|
+| `source` | `source` | `recorded` or `ai_voice` (its meditation's `source`, else the manifest-level `source`, else `recorded`) |
+| `phase` | `phase` | a lower-case word (none) |
+| `themes` | `themes` | list of lower-case words, such as `self_compassion` (`[]`) |
+| `depth` | `depth` | `standard` or `deeper` (`standard`) |
+| `wrapGroup`, `wrapRole` | `wrap_group`, `wrap_role` | a group name, and `check_in`, `permission`, `deeper` or `grounding` (none) |
+| `stretchable` | `stretchable` | `true`/`false` (`false`) |
+| `courseOnly` | `course_only` | `true`/`false` (`false`): refers to other material, never in a daily mix |
+| `healthFlag` | `health_flag` | `claim` or `topic` (none), App Compliance's health flag |
+
+A `deeper` section names its `wrapGroup` with `wrapRole: "deeper"` and must have a `check_in` and a
+`permission` section of that group before it and a `grounding` one after it, in the same
+meditation; a template cannot be deeper. A meditation may set its own `source` (stored on
+`example_meditations.source`), which overrides the manifest's; its sections must all be of that
+source. A course cannot mix recorded and AI-voiced audio, in its meditations or their chunks. The
+manifest-level `tenant` (default `example`) is the teacher's app key: rows are readable only in
+that app.
+
 ```sh
 # Validates every file and measures actual MP3 durations; no network or credentials needed.
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --url https://PROJECT.supabase.co

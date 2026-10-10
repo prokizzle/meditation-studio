@@ -44,9 +44,80 @@ def duration(path):
     return max(1, round(seconds))
 
 
+# SAT-124: Studio's chunk tags (SAT-123), checked here as the database checks them
+# (backend/supabase/migrations/*_example_chunk_tags.sql) so a bad manifest stops before any upload.
+SOURCES = ("recorded", "ai_voice")
+DEPTHS = ("standard", "deeper")
+WRAP_ROLES = ("check_in", "permission", "deeper", "grounding")
+HEALTH_FLAGS = ("claim", "topic")
+# A phase or a theme: a lower-case word. The same pattern is checked in the database.
+WORD = r"[a-z][a-z_]*"
+
+
+def choice(value, allowed, name):
+    if value not in allowed:
+        raise ValueError(f"Invalid {name}: {value!r} (expected one of {', '.join(allowed)})")
+    return value
+
+
+def flag(value, name):
+    if not isinstance(value, bool):
+        raise ValueError(f"Invalid {name}: expected true or false")
+    return value
+
+
+def tenant_of(manifest):
+    tenant = manifest.get("tenant", "example")
+    if not isinstance(tenant, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", tenant):
+        raise ValueError(f"Invalid tenant: {tenant!r} (an app key, such as example)")
+    return tenant
+
+
+def chunk_tags(section, default_source):
+    """The tag columns of one chunk, from its manifest section."""
+    phase = section.get("phase")
+    if phase is not None and (not isinstance(phase, str) or not re.fullmatch(WORD, phase)):
+        raise ValueError(f"Invalid phase: {phase!r} (a lower-case word)")
+    themes = section.get("themes", [])
+    if not isinstance(themes, list) or not all(isinstance(t, str) and re.fullmatch(WORD, t) for t in themes):
+        raise ValueError(f"Invalid themes: {themes!r} (a list of lower-case words)")
+    depth = choice(section.get("depth", "standard"), DEPTHS, "depth")
+    group, role = section.get("wrapGroup"), section.get("wrapRole")
+    if (group is None) != (role is None) or (role is not None and role not in WRAP_ROLES) \
+            or (depth == "deeper") != (role == "deeper"):
+        raise ValueError(f"Invalid wrap for {section.get('id')}: a deeper chunk names its wrapGroup with "
+                         f"wrapRole deeper; its group's chunks take check_in, permission or grounding")
+    health = section.get("healthFlag")
+    if health is not None:
+        choice(health, HEALTH_FLAGS, "health flag")
+    return {
+        "source": choice(section.get("source", default_source), SOURCES, "source"),
+        "phase": phase, "themes": themes, "depth": depth,
+        "wrap_group": group, "wrap_role": role,
+        "stretchable": flag(section.get("stretchable", False), "stretchable"),
+        "course_only": flag(section.get("courseOnly", False), "courseOnly"),
+        "health_flag": health,
+    }
+
+
+def check_wrapping(chunks):
+    """Rule 1: every deeper chunk has its group's check_in and permission before it and grounding after."""
+    for deep in (c for c in chunks if c["depth"] == "deeper"):
+        if deep["meditation_id"] is None:
+            raise ValueError(f"A template cannot be deeper: {deep['id']}")
+        group = [c for c in chunks if c["meditation_id"] == deep["meditation_id"] and c["wrap_group"] == deep["wrap_group"]]
+        before = {c["wrap_role"] for c in group if c["order_index"] < deep["order_index"]}
+        after = {c["wrap_role"] for c in group if c["order_index"] > deep["order_index"]}
+        if not {"check_in", "permission"} <= before or "grounding" not in after:
+            raise ValueError(f"Deeper chunk {deep['id']} is not wrapped: needs check_in and permission "
+                             f"before it and grounding after it, in group {deep['wrap_group']}")
+
+
 def prepare(manifest, directory, url, bucket):
     """Validate the whole bundle and measure audio before any remote operation."""
     directory = directory.resolve()
+    tenant = tenant_of(manifest)
+    default_source = choice(manifest.get("source", "recorded"), SOURCES, "source")
     rows = {"meditations": [], "chunks": [], "courses": []}
     uploads = {}
     seen = set()
@@ -58,7 +129,7 @@ def prepare(manifest, directory, url, bucket):
         seen.add(value)
         return value
 
-    def chunks(sections, meditation_id):
+    def chunks(sections, meditation_id, source):
         if not isinstance(sections, list) or not sections:
             raise ValueError("Each meditation/template bundle needs sections")
         for i, section in enumerate(sections):
@@ -84,24 +155,31 @@ def prepare(manifest, directory, url, bucket):
                 # it for a reader the catalog's read policy lets through.
                 "audio_url": f"storage://{bucket}/{key}",
                 "duration": duration(path),
-                "status": "draft", "reviewed_by": None,
+                "status": "draft", "reviewed_by": None, "tenant": tenant,
+                **chunk_tags(section, source),
             })
+            if meditation_id is not None and rows["chunks"][-1]["source"] != source:
+                raise ValueError(f"Chunk {chunk_id} is {rows['chunks'][-1]['source']} but meditation "
+                                 f"{meditation_id} is {source}: a meditation cannot mix recorded and AI-voiced audio")
 
     for meditation in manifest.get("meditations", []):
         mid = unique(meditation["id"])
-        chunks(meditation["sections"], mid)
+        # Every audio item names its source; a meditation's overrides the bundle default.
+        source = choice(meditation.get("source", default_source), SOURCES, "source")
+        chunks(meditation["sections"], mid, source)
         metadata = meditation["metadata"]
         rows["meditations"].append({
             "id": mid, "title": required_text(metadata["suggestedTitle"]),
             "theme": ", ".join(metadata.get("themes", [])), "has_chunks": True,
             "duration": sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid),
             "author": required_text(meditation.get("author", "Example Teacher")),
-            "status": "draft", "reviewed_by": None,
+            "status": "draft", "reviewed_by": None, "tenant": tenant, "source": source,
         })
     if manifest.get("templates"):
-        chunks(manifest["templates"], None)
+        chunks(manifest["templates"], None, default_source)
     if not rows["chunks"]:
         raise ValueError("Manifest must contain meditations or templates")
+    check_wrapping(rows["chunks"])
     if course := manifest.get("course"):
         mids = [m["id"] for m in rows["meditations"]]
         if not mids:
@@ -109,8 +187,12 @@ def prepare(manifest, directory, url, bucket):
         rows["courses"].append({
             "id": unique(course["id"]), "title": required_text(course["title"]),
             "description": course.get("description", ""), "meditation_ids": mids,
-            "status": "draft", "reviewed_by": None,
+            "status": "draft", "reviewed_by": None, "tenant": tenant,
         })
+        sources = ({m["source"] for m in rows["meditations"] if m["id"] in mids}
+                   | {c["source"] for c in rows["chunks"] if c["meditation_id"] in mids})
+        if len(sources) > 1:
+            raise ValueError("A course cannot mix recorded and AI-voiced audio")
     return rows, uploads
 
 
