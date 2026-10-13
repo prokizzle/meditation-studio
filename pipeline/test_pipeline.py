@@ -335,6 +335,16 @@ class PipelineTest(unittest.TestCase):
                 publish.identifier("../escape")
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_duration_refuses_an_empty_or_unreadable_recording(self):
+        # A talk or chunk row's duration must be positive: the app plays whole audio only with a
+        # known length (sessionChunks), and example_talks.duration is checked > 0 (SAT-130, #1034).
+        for reported in ("0\n", "-1\n", "nan\n", "inf\n"):
+            with patch.object(publish.subprocess, "check_output", return_value=reported):
+                with self.assertRaisesRegex(ValueError, "Invalid audio duration"):
+                    publish.duration(Path("talk.mp3"))
+        with patch.object(publish.subprocess, "check_output", return_value="0.4\n"):
+            self.assertEqual(publish.duration(Path("talk.mp3")), 1)
+
     def test_real_audio_and_offline_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
