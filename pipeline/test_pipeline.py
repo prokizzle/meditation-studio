@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import zlib
 from unittest.mock import Mock, patch
 
 import publish
@@ -249,12 +251,17 @@ class PipelineTest(unittest.TestCase):
             (directory / "001.mp3").write_bytes(b"test")
             rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
             sql = publish.sql_for(rows)
-            locks = [sql.index(f"FROM public.example_{t} WHERE id IN (") for t in ("chunks", "meditations", "courses")]
+            tables = ("chunks", "meditations", "talks", "courses", "course_sessions")
+            # A table is locked by its own rows' ids only, so a table this bundle writes no row to
+            # (a flat course has no talks or sessions) takes no lock.
+            present = [t for t in tables if f"INSERT INTO public.example_{t} " in sql]
+            self.assertEqual(present, ["chunks", "meditations", "courses"])
+            locks = [sql.index(f"FROM public.example_{t} WHERE id IN (") for t in present]
             self.assertEqual(locks, sorted(locks))
             self.assertLess(locks[-1], sql.index("example_live_content"))
-            self.assertEqual(sql.count("ORDER BY id FOR UPDATE"), 3)
+            self.assertEqual(sql.count("ORDER BY id FOR UPDATE"), len(present))
             update_order = [publish.status_sql(["example-test"], "draft", None).index(f"UPDATE public.example_{t}")
-                            for t in ("chunks", "meditations", "courses")]
+                            for t in tables]
             self.assertEqual(update_order, sorted(update_order))
 
     def test_promote_and_unpublish_sql(self):
@@ -262,7 +269,7 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;"))
         # A course brings its meditations, and a meditation its chunks.
         self.assertIn("unnest(c.meditation_ids)", sql)
-        self.assertIn("c.meditation_id IN (SELECT id FROM pg_temp._example_ids)", sql)
+        self.assertIn("c.meditation_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'meditations')", sql)
         self.assertIn("example_unknown_id", sql)
         # The reviewer's name is data, never SQL.
         self.assertNotIn("Nick and Reviewer", sql)
@@ -377,6 +384,18 @@ class PipelineTest(unittest.TestCase):
                       "add column depth text not null default 'standard', add column wrap_group text, "
                       "add column wrap_role text, add column stretchable boolean not null default false, "
                       "add column course_only boolean not null default false, add column health_flag text;")
+                # SAT-130's talks and course sessions (rules and policies: the Supabase stack check).
+                sql("create table example_talks (id text primary key, title text not null, author text, "
+                    "duration integer, audio_url text not null, cover_asset text, "
+                    "source text not null default 'recorded', status text not null default 'draft', "
+                    "reviewed_by text, tenant text not null default 'example');"
+                    "create table example_course_sessions (id text primary key, "
+                    "course_id text not null references example_courses (id) on delete cascade, "
+                    "order_index integer not null, title text not null, description text not null default '', "
+                    "talk_id text references example_talks (id), "
+                    "meditation_id text not null references example_meditations (id), notice text not null, cover_asset text, "
+                    "status text not null default 'draft', reviewed_by text, tenant text not null default 'example', "
+                    "unique (course_id, order_index) deferrable initially deferred);")
                 (directory / "001.mp3").write_bytes(b"test")
                 with patch.object(publish, "duration", return_value=3):
                     rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
@@ -393,6 +412,37 @@ class PipelineTest(unittest.TestCase):
                 rows["courses"][0]["title"] = None
                 self.assertNotEqual(sql(publish.sql_for(rows), check=False).returncode, 0)
                 self.assertNotEqual(sql("select title from example_meditations;").stdout.strip(), "Should roll back")
+                # SAT-130: the same course as sessions (talk, then meditation), then flat again.
+                (directory / "002.mp3").write_bytes(b"two")
+                (directory / "talks").mkdir()
+                (directory / "talks/talk-1.mp3").write_bytes(b"talk")
+                (directory / "art").mkdir()
+                for i, name in enumerate(("course", "talk-1", "s1")):
+                    (directory / f"art/{name}.png").write_bytes(png(1024, 1024, i))
+                with patch.object(publish, "duration", return_value=3):
+                    rows, _ = publish.prepare(sessioned(), directory, "https://example.supabase.co", "example-content")
+                sql(publish.sql_for(rows))
+                sql(publish.sql_for(rows))
+                self.assertEqual(sql("select string_agg(id || ':' || coalesce(talk_id, '-'), ',' order by order_index) "
+                                     "from example_course_sessions;").stdout.strip(),
+                                 "example-test-s1:example-test-talk-1,example-test-s2:-")
+                # The talk is in example_talks, never among the meditations a shipped build lists.
+                self.assertEqual(sql("select count(*) from example_talks where id = 'example-test-talk-1' and audio_url like 'storage://%';").stdout.strip(), "1")
+                self.assertEqual(sql("select count(*) from example_meditations where id = 'example-test-talk-1';").stdout.strip(), "0")
+                self.assertEqual(sql("select meditation_ids from example_courses;").stdout.strip(),
+                                 "{example-test-med-1,example-test-med-2}")
+                course_cover = sql("select cover_asset from example_courses where id = 'example-test';").stdout.strip()
+                self.assertRegex(course_cover, r"\.png$")
+                # A cover set on a meditation (by an earlier manifest, or by hand) survives a republish
+                # whose manifest names none, and so does the course's.
+                sql("update example_meditations set cover_asset = 'storage://example-content/example/kept.png' where id = 'example-test-day-1';")
+                with patch.object(publish, "duration", return_value=3):
+                    flat, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
+                sql(publish.sql_for(flat))
+                self.assertEqual(sql("select count(*) from example_course_sessions;").stdout.strip(), "0")
+                self.assertEqual(sql("select cover_asset from example_meditations where id = 'example-test-day-1';").stdout.strip(),
+                                 "storage://example-content/example/kept.png")
+                self.assertEqual(sql("select cover_asset from example_courses where id = 'example-test';").stdout.strip(), course_cover)
             finally:
                 subprocess.run(["pg_ctl", "-D", str(data), "-m", "immediate", "-w", "stop"], check=True, capture_output=True)
 
@@ -589,6 +639,286 @@ class ChunkTagTest(unittest.TestCase):
                                                        "transcript": "Synthetic.", "source": "ai_voice"})
         with self.assertRaisesRegex(ValueError, "mix"):
             self.prepare(manifest)
+
+
+def png(width, height, shade=0x80):
+    """A real PNG of the given size, one grey shade throughout (shades keep test files distinct)."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes([shade]) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def sessioned():
+    """Studio's course shape (SAT-130), synthetic: a talk then a meditation, and a bonus meditation alone."""
+    def meditation(n):
+        return {"id": f"example-test-med-{n}", "metadata": {"suggestedTitle": f"Practice {n}"},
+                "sections": [{"id": f"example-test-med-{n}-body", "function": "body", "audio": "001.mp3",
+                              "transcript": "Synthetic."},
+                             {"id": f"example-test-med-{n}-end", "function": "closing", "audio": "002.mp3",
+                              "transcript": "Synthetic.", "groundingEnd": True}]}
+    return {
+        "course": {"id": "example-test", "title": "Test course", "description": "Synthetic.", "cover": "art/course.png"},
+        "meditations": [meditation(1), meditation(2)],
+        "sessions": [
+            {"order": 1, "id": "example-test-s1", "title": "Session one", "description": "Begin.",
+             "talk": {"id": "example-test-talk-1", "title": "Talk one", "audio": "talks/talk-1.mp3",
+                      "cover": "art/talk-1.png"},
+             "meditationId": "example-test-med-1", "notice": "A synthetic notice.", "cover": "art/s1.png"},
+            {"order": 2, "id": "example-test-s2", "title": "Bonus", "meditationId": "example-test-med-2",
+             "notice": "A synthetic notice."},
+        ],
+    }
+
+
+class SessionTest(unittest.TestCase):
+    """SAT-130: a course of sessions (talk played whole, then meditation), whole-audio talks and cover art."""
+
+    def prepare(self, manifest, files=None):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=7):
+            directory = Path(tmp)
+            defaults = {"001.mp3": b"one", "002.mp3": b"two", "talks/talk-1.mp3": b"talk",
+                        "art/course.png": png(1024, 1024, 0x10), "art/talk-1.png": png(1024, 1024, 0x20),
+                        "art/s1.png": png(1024, 1024, 0x30)}
+            for name, data in {**defaults, **(files or {})}.items():
+                (directory / name).parent.mkdir(parents=True, exist_ok=True)
+                (directory / name).write_bytes(data)
+            return publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
+
+    def fails(self, manifest, message, files=None):
+        with self.assertRaisesRegex(ValueError, message):
+            self.prepare(manifest, files)
+
+    def test_sessions_map_to_session_rows_and_the_talk_to_a_whole_audio_talk_row(self):
+        rows, uploads = self.prepare(sessioned())
+        s1, s2 = rows["sessions"]
+        self.assertEqual({k: s1[k] for k in ("id", "course_id", "order_index", "title", "description",
+                                             "talk_id", "meditation_id", "notice", "status",
+                                             "reviewed_by", "tenant")},
+                         {"id": "example-test-s1", "course_id": "example-test", "order_index": 1,
+                          "title": "Session one", "description": "Begin.", "talk_id": "example-test-talk-1",
+                          "meditation_id": "example-test-med-1", "notice": "A synthetic notice.", "status": "draft",
+                          "reviewed_by": None, "tenant": "example"})
+        self.assertRegex(s1["cover_asset"], r"^storage://example-content/example/[0-9a-f]{64}\.png$")
+        self.assertEqual((s2["talk_id"], s2["cover_asset"], s2["description"]), (None, None, ""))
+        [talk] = rows["talks"]
+        self.assertEqual((talk["id"], talk["duration"], talk["title"], talk["source"], talk["status"], talk["tenant"]),
+                         ("example-test-talk-1", 7, "Talk one", "recorded", "draft", "example"))
+        self.assertRegex(talk["audio_url"], r"^storage://example-content/example/[0-9a-f]{64}\.mp3$")
+        self.assertRegex(talk["cover_asset"], r"\.png$")
+        self.assertFalse([c for c in rows["chunks"] if c["meditation_id"] == "example-test-talk-1"])
+        # A talk is never a meditation row: shipped builds list every meditation and would show it alone.
+        self.assertEqual([m["id"] for m in rows["meditations"]], ["example-test-med-1", "example-test-med-2"])
+        # Shipped builds read meditation_ids alone and play every id as a lesson: meditations only.
+        self.assertEqual(rows["courses"][0]["meditation_ids"], ["example-test-med-1", "example-test-med-2"])
+        self.assertRegex(rows["courses"][0]["cover_asset"], r"\.png$")
+        self.assertEqual(sorted(k.rsplit(".", 1)[1] for k in uploads), ["mp3", "mp3", "mp3", "png", "png", "png"])
+        # jsonb_populate_recordset takes its column list from the first row: every row has the same keys.
+        for table in ("meditations", "talks", "chunks", "courses", "sessions"):
+            self.assertEqual(len({tuple(sorted(row)) for row in rows[table]}), 1, table)
+
+    def test_sessions_are_ordered_by_their_order_not_by_manifest_position(self):
+        manifest = sessioned()
+        manifest["sessions"].reverse()
+        rows, _ = self.prepare(manifest)
+        self.assertEqual(rows["courses"][0]["meditation_ids"], ["example-test-med-1", "example-test-med-2"])
+
+    def test_a_flat_course_has_no_sessions_and_keeps_every_meditation(self):
+        rows, _ = self.prepare(bundle(), {"001.mp3": b"test"})
+        self.assertEqual(rows["sessions"], [])
+        self.assertEqual(rows["courses"][0]["meditation_ids"], ["example-test-day-1"])
+        self.assertIsNone(rows["courses"][0]["cover_asset"])
+        self.assertIsNone(rows["meditations"][0]["cover_asset"])
+        self.assertEqual(rows["talks"], [])
+
+    def test_a_session_meditation_ends_on_a_grounding_chunk(self):
+        manifest = sessioned()
+        del manifest["meditations"][1]["sections"][1]["groundingEnd"]
+        self.fails(manifest, "grounding")
+        # The grounding chunk is the last one, not merely present.
+        manifest = sessioned()
+        manifest["meditations"][0]["sections"].reverse()
+        self.fails(manifest, "grounding")
+        # A wrap group's grounding role ends a meditation as well as Studio's groundingEnd tag.
+        manifest = sessioned()
+        end = manifest["meditations"][0]["sections"][1]
+        del end["groundingEnd"]
+        end.update({"wrapGroup": "w1", "wrapRole": "grounding"})
+        self.prepare(manifest)
+        manifest["meditations"][0]["sections"][1]["groundingEnd"] = "yes"
+        self.fails(manifest, "groundingEnd")
+
+    def test_session_validation(self):
+        cases = []
+        m = sessioned(); del m["course"]; cases.append((m, "course"))
+        m = sessioned(); m["sessions"] = []; cases.append((m, "session"))
+        m = sessioned(); m["sessions"][1]["order"] = 3; cases.append((m, "order"))
+        m = sessioned(); m["sessions"][1]["order"] = 1; cases.append((m, "order"))
+        m = sessioned(); m["sessions"][1]["order"] = "2"; cases.append((m, "order"))
+        m = sessioned(); m["sessions"][1]["meditationId"] = "example-test-elsewhere"; cases.append((m, "not a meditation"))
+        m = sessioned(); m["sessions"][1]["meditationId"] = "example-test-med-1"; cases.append((m, "more than one session"))
+        m = sessioned(); m["sessions"][1]["meditationId"] = "example-test-talk-1"; cases.append((m, "not a meditation"))
+        m = sessioned(); del m["sessions"][1]; cases.append((m, "in no session"))
+        m = sessioned(); del m["sessions"][1]["notice"]; cases.append((m, "notice"))
+        m = sessioned(); m["sessions"][1]["notice"] = "  "; cases.append((m, "notice"))
+        m = sessioned(); m["sessions"][1]["title"] = ""; cases.append((m, "title"))
+        m = sessioned(); m["sessions"][1]["id"] = "example-test-med-1"; cases.append((m, "Duplicate"))
+        m = sessioned(); m["sessions"][0]["talk"]["id"] = "example-test-med-2"; cases.append((m, "Duplicate"))
+        m = sessioned(); del m["sessions"][0]["talk"]["title"]; cases.append((m, "title"))
+        m = sessioned(); m["sessions"][0]["talk"]["audio"] = "../talk.mp3"; cases.append((m, "escapes"))
+        m = sessioned(); m["sessions"][0]["talk"]["audio"] = "talks/talk-1.wav"; cases.append((m, "MP3"))
+        m = sessioned(); m["sessions"][0]["talk"]["sections"] = []; cases.append((m, "whole"))
+        m = sessioned(); m["sessions"][0]["talk"]["source"] = "ai_voice"; cases.append((m, "mix"))
+        for manifest, message in cases:
+            with self.subTest(message=message):
+                self.fails(manifest, message)
+
+    def test_cover_art_is_a_1024_square_png_inside_the_manifest_directory(self):
+        self.fails(sessioned(), "1024", {"art/course.png": png(512, 512)})
+        self.fails(sessioned(), "1024", {"art/s1.png": png(1024, 768)})
+        self.fails(sessioned(), "PNG", {"art/talk-1.png": b"GIF89a not a png"})
+        manifest = sessioned()
+        manifest["course"]["cover"] = "art/course.jpg"
+        self.fails(manifest, "PNG", {"art/course.jpg": png(1024, 1024)})
+        manifest = sessioned()
+        manifest["sessions"][0]["cover"] = "../outside.png"
+        self.fails(manifest, "escapes")
+
+    def test_a_talk_only_bundle_needs_no_chunked_template(self):
+        # Talks produce no chunks; the bundle is still content (critic #20 on the old 'no chunks' refusal).
+        manifest = sessioned()
+        rows, _ = self.prepare(manifest)
+        self.assertTrue(rows["talks"])
+        self.fails({"course": {"id": "example-test", "title": "Empty"}}, "meditations, talks or templates")
+
+    def test_sql_writes_sessions_and_removes_the_course_sessions_it_no_longer_lists(self):
+        rows, _ = self.prepare(sessioned())
+        sql = publish.sql_for(rows)
+        self.assertIn("INSERT INTO public.example_course_sessions", sql)
+        # Upserted after the courses and meditations they reference (immediate foreign keys).
+        self.assertLess(sql.index("INSERT INTO public.example_courses"), sql.index("INSERT INTO public.example_course_sessions"))
+        self.assertIn("DELETE FROM public.example_course_sessions WHERE course_id IN", sql)
+        self.assertIn("'example-test-s1'", sql)
+        self.assertIn("'example-test-talk-1'", sql)
+        # A course republished flat drops the sessions it had.
+        flat, _ = self.prepare(bundle(), {"001.mp3": b"test"})
+        self.assertIn("DELETE FROM public.example_course_sessions WHERE course_id IN", publish.sql_for(flat))
+        self.assertNotIn("INSERT INTO public.example_course_sessions", publish.sql_for(flat))
+
+    def test_promoting_a_course_brings_its_sessions_and_their_talks(self):
+        sql = publish.status_sql(["example-test"], "published", "Nick")
+        self.assertIn("SELECT 'sessions', s.id FROM public.example_course_sessions s", sql)
+        self.assertIn("SELECT 'talks', s.talk_id FROM public.example_course_sessions s", sql)
+        self.assertIn("UPDATE public.example_course_sessions SET status = 'published'", sql)
+        self.assertIn("UPDATE public.example_talks SET status = 'published'", sql)
+        self.assertIn("NOT EXISTS (SELECT 1 FROM public.example_course_sessions x WHERE x.id = i.id)", sql)
+        self.assertIn("NOT EXISTS (SELECT 1 FROM public.example_talks x WHERE x.id = i.id)", sql)
+
+    def test_a_session_id_is_refused_before_the_course_expansion(self):
+        # A session moves with its course; promoted alone it could never commit (its course stays a draft).
+        for status, reviewer in (("published", "Nick"), ("draft", None)):
+            sql = publish.status_sql(["example-test-s1"], status, reviewer)
+            refusal = sql.index("example_session_id")
+            self.assertIn("promote or unpublish its course", sql)
+            self.assertLess(refusal, sql.index("INSERT INTO pg_temp._example_ids"))
+
+    def test_a_meditation_may_name_its_cover_and_a_republish_never_blanks_one(self):
+        manifest = sessioned()
+        manifest["meditations"][0]["cover"] = "art/s1.png"
+        rows, _ = self.prepare(manifest)
+        self.assertRegex(rows["meditations"][0]["cover_asset"], r"\.png$")
+        self.assertIsNone(rows["meditations"][1]["cover_asset"])
+        sql = publish.sql_for(rows)
+        for table in ("example_meditations", "example_talks", "example_courses", "example_course_sessions"):
+            self.assertIn(f"cover_asset = coalesce(EXCLUDED.cover_asset, public.{table}.cover_asset)", sql)
+        self.assertNotIn("cover_asset = EXCLUDED.cover_asset", sql)
+
+    def test_each_table_is_promoted_and_unpublished_by_its_own_ids_only(self):
+        # Sentry on #1033: ids are unique per table, so an unscoped "WHERE id IN (...)" would move a
+        # chunk, meditation, talk, course or session that merely shares an id with the one named.
+        for status, reviewer in (("published", "Nick"), ("draft", None)):
+            sql = publish.status_sql(["example-test"], status, reviewer)
+            for key, table in publish.EXAMPLE_TABLES.items():
+                self.assertRegex(sql, rf"UPDATE public\.{table} SET [^;]* WHERE id IN "
+                                      rf"\(SELECT id FROM pg_temp\._example_ids WHERE tbl = '{key}'\);")
+            self.assertNotIn("WHERE id IN (SELECT id FROM pg_temp._example_ids);", sql)
+            self.assertIn("example_ambiguous_id", sql)
+            self.assertLess(sql.index("example_ambiguous_id"), sql.index("INSERT INTO pg_temp._example_ids"))
+        sql = publish.status_sql(["example-test"], "published", "Nick")
+        # Each expansion follows its own table: a course's meditations, a course's sessions, a
+        # session's talk, a meditation's chunks.
+        self.assertIn("SELECT 'meditations', unnest(c.meditation_ids) FROM public.example_courses c "
+                      "WHERE c.id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'courses')", sql)
+        self.assertIn("SELECT 'sessions', s.id FROM public.example_course_sessions s "
+                      "WHERE s.course_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'courses')", sql)
+        self.assertIn("SELECT 'talks', s.talk_id FROM public.example_course_sessions s "
+                      "WHERE s.id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'sessions')", sql)
+        self.assertIn("SELECT 'chunks', c.id FROM public.example_chunks c "
+                      "WHERE c.meditation_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'meditations')", sql)
+
+    def test_publish_locks_and_checks_each_table_by_its_own_ids_only(self):
+        rows, _ = self.prepare(sessioned())
+        sql = publish.sql_for(rows)
+        self.assertIn("SELECT 1 FROM public.example_talks WHERE id IN ('example-test-talk-1') ORDER BY id FOR UPDATE;", sql)
+        self.assertIn("SELECT 1 FROM public.example_courses WHERE id IN ('example-test') ORDER BY id FOR UPDATE;", sql)
+        self.assertIn("SELECT 1 FROM public.example_talks WHERE status = 'published' AND id IN ('example-test-talk-1')", sql)
+        self.assertNotIn("example_talks WHERE id IN ('example-test-med-1'", sql)
+
+    def test_one_id_for_two_entities_of_a_manifest_is_refused(self):
+        manifest = sessioned()
+        manifest["sessions"][0]["talk"]["id"] = "example-test-med-2"
+        self.fails(manifest, "Duplicate ID: example-test-med-2")
+        manifest = sessioned()
+        manifest["sessions"][1]["id"] = "example-test-talk-1"
+        self.fails(manifest, "Duplicate ID: example-test-talk-1")
+
+    def test_null_optional_text_is_written_as_empty_or_its_default(self):
+        # Sentry on #1033: an explicit null reached NOT NULL columns.
+        manifest = sessioned()
+        manifest["sessions"][0]["description"] = None
+        manifest["course"]["description"] = None
+        manifest["sessions"][0]["talk"]["author"] = None
+        manifest["meditations"][0]["author"] = None
+        manifest["meditations"][0]["metadata"]["themes"] = None
+        rows, _ = self.prepare(manifest)
+        self.assertEqual(rows["sessions"][0]["description"], "")
+        self.assertEqual(rows["courses"][0]["description"], "")
+        self.assertEqual(rows["talks"][0]["author"], "Example Teacher")
+        self.assertEqual(rows["meditations"][0]["author"], "Example Teacher")
+        self.assertEqual(rows["meditations"][0]["theme"], "")
+
+    def test_a_talk_its_course_no_longer_plays_is_removed_unless_another_session_holds_it(self):
+        # Sentry on #1033: replacing or dropping a session's talk left the old example_talks row,
+        # still published and readable. The talks this bundle's courses referenced before the write
+        # are captured first, and after the session cleanup each one no manifest row and no session
+        # of any course still names is deleted, as an obsolete session is.
+        rows, _ = self.prepare(sessioned())
+        for replace in (False, True):
+            sql = publish.sql_for(rows, replace_published=replace)
+            capture = sql.index("CREATE TEMP TABLE _example_old_talks ON COMMIT DROP AS SELECT s.talk_id "
+                                "FROM public.example_course_sessions s WHERE s.course_id IN ('example-test') "
+                                "AND s.talk_id IS NOT NULL;")
+            self.assertLess(capture, sql.index("INSERT INTO public.example_course_sessions"))
+            cleanup = sql.index("DELETE FROM public.example_talks t WHERE t.id IN (SELECT talk_id FROM pg_temp._example_old_talks)")
+            self.assertLess(sql.index("DELETE FROM public.example_course_sessions WHERE course_id IN"), cleanup)
+            statement = sql[cleanup:sql.index(";", cleanup)]
+            self.assertIn("t.id NOT IN (SELECT id FROM jsonb_populate_recordset(NULL::public.example_talks", statement)
+            self.assertIn("NOT EXISTS (SELECT 1 FROM public.example_course_sessions s WHERE s.talk_id = t.id)", statement)
+        # A bundle with no course replaces no session list, so it removes no talk.
+        flat = {**rows, "courses": [], "sessions": [], "talks": []}
+        self.assertNotIn("_example_old_talks", publish.sql_for(flat))
+
+    def test_live_upload_sends_cover_art_as_png(self):
+        rows, uploads = self.prepare(sessioned())
+        # prepare's temporary directory is gone; publish reads each file, so stand in for it.
+        uploads = {name: Mock(read_bytes=Mock(return_value=b"x")) for name in uploads}
+        with patch.dict(os.environ, {"DATABASE_URL": "postgres://localhost/test", "SUPABASE_SERVICE_ROLE_KEY": "fake"}), \
+             patch.object(publish.subprocess, "run"), \
+             patch.object(publish, "request", return_value=b'[{"id":"example-content","public":false}]') as request:
+            publish.publish(rows, uploads, "https://example.supabase.co", "example-content")
+        types = {call.args[0].rsplit(".", 1)[1]: call.args[4] for call in request.call_args_list[1:]}
+        self.assertEqual(types, {"mp3": "audio/mpeg", "png": "image/png"})
 
 
 if __name__ == "__main__":

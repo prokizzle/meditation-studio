@@ -28,9 +28,9 @@ def identifier(value):
     return value
 
 
-def required_text(value):
+def required_text(value, name="text"):
     if not isinstance(value, str) or not value.strip():
-        raise ValueError("Expected nonempty text")
+        raise ValueError(f"Expected nonempty {name}")
     return value
 
 
@@ -113,14 +113,48 @@ def check_wrapping(chunks):
                              f"before it and grounding after it, in group {deep['wrap_group']}")
 
 
+# SAT-130: cover art is a square PNG at the App Store artwork size Studio delivers.
+COVER_SIZE = (1024, 1024)
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def inside(directory, relative, what):
+    """The file a manifest names, which must stay inside the manifest's own directory."""
+    path = (directory / relative).resolve()
+    # resolve() collapses '..' and symlinks; require the result to still be inside the manifest's
+    # own directory before it is read, hashed, or uploaded (a live publish uploads to the shared
+    # catalog's bucket).
+    if not path.is_relative_to(directory):
+        raise ValueError(f"{what} path escapes manifest directory: {relative}")
+    return path
+
+
+def png_size(path):
+    """(width, height) from a PNG's IHDR, or None when the file is not a PNG."""
+    with open(path, "rb") as handle:
+        head = handle.read(24)
+    if len(head) < 24 or head[:8] != PNG_SIGNATURE or head[12:16] != b"IHDR":
+        return None
+    return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+def ends_on_grounding(chunks, section):
+    """A session's meditation ends on a grounding chunk: Studio's groundingEnd tag or a grounding wrap role."""
+    tag = section.get("groundingEnd", False)
+    if not isinstance(tag, bool):
+        raise ValueError("Invalid groundingEnd: expected true or false")
+    return tag or chunks[-1]["wrap_role"] == "grounding"
+
+
 def prepare(manifest, directory, url, bucket):
     """Validate the whole bundle and measure audio before any remote operation."""
     directory = directory.resolve()
     tenant = tenant_of(manifest)
     default_source = choice(manifest.get("source", "recorded"), SOURCES, "source")
-    rows = {"meditations": [], "chunks": [], "courses": []}
+    rows = {"meditations": [], "talks": [], "chunks": [], "courses": [], "sessions": []}
     uploads = {}
     seen = set()
+    grounded = {}
 
     def unique(value):
         value = identifier(value)
@@ -128,6 +162,30 @@ def prepare(manifest, directory, url, bucket):
             raise ValueError(f"Duplicate ID: {value}")
         seen.add(value)
         return value
+
+    def mp3(relative):
+        """Hash an MP3 into the bucket; returns (storage URL, path)."""
+        path = inside(directory, relative, "Audio")
+        if path.suffix.lower() != ".mp3" or not path.is_file():
+            raise ValueError(f"Missing MP3: {path}")
+        key = f"example/{hashlib.sha256(path.read_bytes()).hexdigest()}.mp3"
+        uploads[key] = path
+        # The bucket is private (SAT-126 PR 2): rows name the object, and the app signs it for a
+        # reader the catalog's read policy lets through.
+        return f"storage://{bucket}/{key}", path
+
+    def cover(relative):
+        """Hash a 1024x1024 PNG into the bucket (SAT-130); None when the manifest names none."""
+        if relative is None:
+            return None
+        path = inside(directory, relative, "Cover")
+        if path.suffix.lower() != ".png" or not path.is_file() or png_size(path) is None:
+            raise ValueError(f"Cover must be a PNG file: {relative}")
+        if png_size(path) != COVER_SIZE:
+            raise ValueError(f"Cover must be 1024x1024 pixels: {relative} is {png_size(path)}")
+        key = f"example/{hashlib.sha256(path.read_bytes()).hexdigest()}.png"
+        uploads[key] = path
+        return f"storage://{bucket}/{key}"
 
     def chunks(sections, meditation_id, source):
         if not isinstance(sections, list) or not sections:
@@ -137,30 +195,20 @@ def prepare(manifest, directory, url, bucket):
             function = "rescue" if section.get("isRescue") else section["function"]
             if function not in ("intro", "body", "rescue", "closing"):
                 raise ValueError(f"Invalid chunk function: {function}")
-            path = (directory / section["audio"]).resolve()
-            # resolve() collapses '..' and symlinks; require the result to still be
-            # inside the manifest's own directory before it is read, hashed, or
-            # uploaded (a live publish uploads to the shared catalog's bucket).
-            if not path.is_relative_to(directory):
-                raise ValueError(f"Audio path escapes manifest directory: {section['audio']}")
-            if path.suffix.lower() != ".mp3" or not path.is_file():
-                raise ValueError(f"Missing MP3: {path}")
-            digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            key = f"example/{digest}.mp3"
-            uploads[key] = path
+            audio_url, path = mp3(section["audio"])
             rows["chunks"].append({
                 "id": chunk_id, "meditation_id": meditation_id, "order_index": i,
                 "function": function, "text": required_text(section["transcript"]),
-                # The bucket is private (SAT-126 PR 2): rows name the object, and the app signs
-                # it for a reader the catalog's read policy lets through.
-                "audio_url": f"storage://{bucket}/{key}",
-                "duration": duration(path),
+                "audio_url": audio_url, "duration": duration(path),
                 "status": "draft", "reviewed_by": None, "tenant": tenant,
                 **chunk_tags(section, source),
             })
             if meditation_id is not None and rows["chunks"][-1]["source"] != source:
                 raise ValueError(f"Chunk {chunk_id} is {rows['chunks'][-1]['source']} but meditation "
                                  f"{meditation_id} is {source}: a meditation cannot mix recorded and AI-voiced audio")
+        if meditation_id is not None:
+            own = [c for c in rows["chunks"] if c["meditation_id"] == meditation_id]
+            grounded[meditation_id] = ends_on_grounding(own, sections[-1])
 
     for meditation in manifest.get("meditations", []):
         mid = unique(meditation["id"])
@@ -170,30 +218,104 @@ def prepare(manifest, directory, url, bucket):
         metadata = meditation["metadata"]
         rows["meditations"].append({
             "id": mid, "title": required_text(metadata["suggestedTitle"]),
-            "theme": ", ".join(metadata.get("themes", [])), "has_chunks": True,
+            "theme": ", ".join(metadata.get("themes") or []), "has_chunks": True,
             "duration": sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid),
-            "author": required_text(meditation.get("author", "Example Teacher")),
+            "author": required_text(meditation.get("author") or "Example Teacher"),
             "status": "draft", "reviewed_by": None, "tenant": tenant, "source": source,
+            # None keeps the cover the row already has (sql_for); a manifest never clears one.
+            "cover_asset": cover(meditation.get("cover")),
         })
     if manifest.get("templates"):
         chunks(manifest["templates"], None, default_source)
-    if not rows["chunks"]:
-        raise ValueError("Manifest must contain meditations or templates")
+    sessions(manifest, rows, unique, mp3, cover, tenant, grounded, default_source)
+    if not rows["chunks"] and not rows["meditations"] and not rows["talks"]:
+        raise ValueError("Manifest must contain meditations, talks or templates")
     check_wrapping(rows["chunks"])
     if course := manifest.get("course"):
-        mids = [m["id"] for m in rows["meditations"]]
+        mids = ([s["meditation_id"] for s in rows["sessions"]] if rows["sessions"]
+                else [m["id"] for m in rows["meditations"]])
         if not mids:
             raise ValueError("A course needs meditations")
+        course_id = unique(course["id"])
         rows["courses"].append({
-            "id": unique(course["id"]), "title": required_text(course["title"]),
-            "description": course.get("description", ""), "meditation_ids": mids,
+            "id": course_id, "title": required_text(course["title"]),
+            "description": course.get("description") or "", "meditation_ids": mids,
+            "cover_asset": cover(course.get("cover")),
             "status": "draft", "reviewed_by": None, "tenant": tenant,
         })
+        for session in rows["sessions"]:
+            session["course_id"] = course_id
         sources = ({m["source"] for m in rows["meditations"] if m["id"] in mids}
+                   | {t["source"] for t in rows["talks"]}
                    | {c["source"] for c in rows["chunks"] if c["meditation_id"] in mids})
         if len(sources) > 1:
             raise ValueError("A course cannot mix recorded and AI-voiced audio")
     return rows, uploads
+
+
+def sessions(manifest, rows, unique, mp3, cover, tenant, grounded, default_source):
+    """SAT-130: a course of sessions, each an optional talk played whole and then a meditation.
+
+    A session's meditation is one of this manifest's meditations, used by one session only, and
+    ends on a grounding chunk; every meditation of the manifest is in a session. A talk becomes a
+    example_talks row (whole audio, no chunks), never a example_meditations row: shipped builds list
+    every meditation, and would show a talk on its own. The course's meditation_ids lists the
+    sessions' meditations in session order, so builds that read only meditation_ids keep working.
+    """
+    listed = manifest.get("sessions")
+    if listed is None:
+        return
+    if not manifest.get("course"):
+        raise ValueError("Sessions belong to a course: the manifest needs a course")
+    if not isinstance(listed, list) or not listed:
+        raise ValueError("A sessioned course needs at least one session")
+    orders = [s.get("order") for s in listed]
+    if not all(isinstance(o, int) and not isinstance(o, bool) for o in orders) \
+            or sorted(orders) != list(range(1, len(listed) + 1)):
+        raise ValueError(f"Session order must be 1 to {len(listed)}, each once: got {orders}")
+    meditations = {m["id"] for m in rows["meditations"]}
+    used = set()
+    for session in sorted(listed, key=lambda s: s["order"]):
+        sid = unique(session["id"])
+        mid = session.get("meditationId")
+        if mid not in meditations:
+            raise ValueError(f"Session {sid}: {mid!r} is not a meditation of this manifest")
+        if mid in used:
+            raise ValueError(f"Meditation {mid} is in more than one session")
+        used.add(mid)
+        if not grounded[mid]:
+            raise ValueError(f"Session {sid}: meditation {mid} must end on a grounding chunk "
+                             f"(groundingEnd: true, or wrapRole grounding, on its last section)")
+        notice = session.get("notice")
+        if not isinstance(notice, str) or not notice.strip():
+            raise ValueError(f"Session {sid} needs its notice")
+        rows["sessions"].append({
+            "id": sid, "course_id": None, "order_index": session["order"],
+            "title": required_text(session.get("title"), "session title"), "description": session.get("description") or "",
+            "talk_id": talk(session.get("talk"), rows, unique, mp3, cover, tenant, default_source),
+            "meditation_id": mid, "notice": notice, "cover_asset": cover(session.get("cover")),
+            "status": "draft", "reviewed_by": None, "tenant": tenant,
+        })
+    if missing := sorted(meditations - used):
+        raise ValueError(f"Meditation {missing[0]} is in no session: a sessioned course plays every meditation in a session")
+
+
+def talk(entry, rows, unique, mp3, cover, tenant, default_source):
+    """A talk: one recording played whole, a example_talks row; returns its id, or None."""
+    if entry is None:
+        return None
+    tid = unique(entry["id"])
+    if "sections" in entry:
+        raise ValueError(f"Talk {tid} plays whole: give its audio, not sections")
+    audio_url, path = mp3(entry["audio"])
+    rows["talks"].append({
+        "id": tid, "title": required_text(entry.get("title"), "talk title"),
+        "author": required_text(entry.get("author") or "Example Teacher"), "duration": duration(path),
+        "audio_url": audio_url, "cover_asset": cover(entry.get("cover")),
+        "source": choice(entry.get("source", default_source), SOURCES, "source"),
+        "status": "draft", "reviewed_by": None, "tenant": tenant,
+    })
+    return tid
 
 
 # This tool only ever writes the Example Awareness Training catalog (see
@@ -207,7 +329,13 @@ EXAMPLE_TABLES = {
     "meditations": "example_meditations",
     "chunks": "example_chunks",
     "courses": "example_courses",
+    "talks": "example_talks",
+    "sessions": "example_course_sessions",
 }
+# Upsert order: a session references its course, talk and meditation through immediate foreign keys.
+WRITE_ORDER = ("meditations", "talks", "chunks", "courses", "sessions")
+# status_sql's UPDATE order; sql_for locks rows in the same order, so the two queue, not deadlock.
+STATUS_ORDER = ("chunks", "meditations", "talks", "courses", "sessions")
 
 
 def sql_for(rows, replace_published=False):
@@ -219,19 +347,21 @@ def sql_for(rows, replace_published=False):
     still holds a meditation that went back to draft.
     """
     statements = ["BEGIN;", "SET LOCAL standard_conforming_strings = on;"]
-    if not replace_published:
-        ids = [row["id"] for table in ("meditations", "chunks", "courses") for row in rows[table]]
-        listed = ", ".join(f"'{identifier(i)}'" for i in ids)
+    # Each table is locked and checked by its own rows' ids only: ids are unique per table, so
+    # another table's row may share one (the migration's id guard refuses that for new rows).
+    listed = {table: ", ".join(f"'{identifier(row['id'])}'" for row in rows[table]) for table in WRITE_ORDER}
+    if not replace_published and any(listed.values()):
         # Lock the rows before checking them: a --promote committing between the check and the
         # upsert below would otherwise be overwritten as a draft. Tables in status_sql's UPDATE
         # order and rows by id, so a concurrent promote and this run queue rather than deadlock.
-        for table in ("chunks", "meditations", "courses"):
-            statements.append(
-                f"SELECT 1 FROM public.{EXAMPLE_TABLES[table]} WHERE id IN ({listed}) ORDER BY id FOR UPDATE;")
+        for table in STATUS_ORDER:
+            if listed[table]:
+                statements.append(
+                    f"SELECT 1 FROM public.{EXAMPLE_TABLES[table]} WHERE id IN ({listed[table]}) ORDER BY id FOR UPDATE;")
         statements.append(
             "DO $$ BEGIN IF EXISTS ("
-            + " UNION ALL ".join(f"SELECT 1 FROM public.{EXAMPLE_TABLES[t]} WHERE status = 'published' AND id IN ({listed})"
-                                 for t in ("meditations", "chunks", "courses"))
+            + " UNION ALL ".join(f"SELECT 1 FROM public.{EXAMPLE_TABLES[t]} WHERE status = 'published' AND id IN ({listed[t]})"
+                                 for t in WRITE_ORDER if listed[t])
             + ") THEN RAISE EXCEPTION 'example_live_content' USING DETAIL = "
             "'This manifest rewrites published content. Unpublish it first, or pass --replace-published "
             "to take it back to draft.'; END IF; END $$;")
@@ -240,15 +370,36 @@ def sql_for(rows, replace_published=False):
         encoded = json.dumps(rows[table], ensure_ascii=False).encode().hex()
         return f"jsonb_populate_recordset(NULL::public.{EXAMPLE_TABLES[table]}, convert_from(decode('{encoded}', 'hex'), 'UTF8')::jsonb)"
 
-    for table in ("meditations", "chunks", "courses"):
+    if listed["courses"]:
+        # The talks this bundle's courses play before the write, so the ones the manifest no longer
+        # gives a session can go after it (below).
+        statements.append(
+            "CREATE TEMP TABLE _example_old_talks ON COMMIT DROP AS SELECT s.talk_id "
+            f"FROM public.{EXAMPLE_TABLES['sessions']} s WHERE s.course_id IN ({listed['courses']}) "
+            "AND s.talk_id IS NOT NULL;")
+    for table in WRITE_ORDER:
         if not rows[table]:
             continue
         columns = list(rows[table][0])
         names = ", ".join(columns)
-        updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in columns if c != "id")
+        # A row whose manifest names no cover keeps the cover it has: a republish never blanks one.
+        updates = ", ".join(
+            f"{c} = coalesce(EXCLUDED.{c}, public.{EXAMPLE_TABLES[table]}.{c})" if c == "cover_asset"
+            else f"{c} = EXCLUDED.{c}" for c in columns if c != "id")
         statements.append(f"INSERT INTO public.{EXAMPLE_TABLES[table]} ({names}) SELECT {names} FROM {records(table)} ON CONFLICT (id) DO UPDATE SET {updates};")
     if rows["meditations"]:
         statements.append(f"DELETE FROM public.{EXAMPLE_TABLES['chunks']} WHERE meditation_id IN (SELECT id FROM {records('meditations')}) AND id NOT IN (SELECT id FROM {records('chunks')});")
+    if rows["courses"]:
+        # SAT-130: a manifest holds a course's complete session list; one republished flat has none.
+        statements.append(f"DELETE FROM public.{EXAMPLE_TABLES['sessions']} WHERE course_id IN (SELECT id FROM {records('courses')}) AND id NOT IN (SELECT id FROM {records('sessions')});")
+        # A talk plays only inside a session. One these courses played before, that the manifest no
+        # longer names and no session of any course still holds, would stay published and readable
+        # on its own, so it goes like the session that held it. A talk another course's session
+        # still references is kept.
+        statements.append(
+            f"DELETE FROM public.{EXAMPLE_TABLES['talks']} t WHERE t.id IN (SELECT talk_id FROM pg_temp._example_old_talks) "
+            f"AND t.id NOT IN (SELECT id FROM {records('talks')}) "
+            f"AND NOT EXISTS (SELECT 1 FROM public.{EXAMPLE_TABLES['sessions']} s WHERE s.talk_id = t.id);")
     statements.append("COMMIT;")
     return "\n".join(statements) + "\n"
 
@@ -256,10 +407,12 @@ def sql_for(rows, replace_published=False):
 def status_sql(ids, status, reviewed_by):
     """Promote (status 'published') or unpublish (status 'draft') content, in one transaction.
 
-    A course brings the meditations in it, and a meditation its chunks; a template chunk is named
-    on its own. An id that is in no table fails the whole transaction. Promoting records who
-    reviewed it and stamps a course's published_at the first time. The publish-order checks run at
-    COMMIT, so a meditation another published course still holds cannot be unpublished here.
+    A course brings the meditations in it, its sessions and their talks, and a meditation its
+    chunks; a template chunk is named on its own. A session id is refused: a session moves with its
+    course, and promoting one alone could never commit. An id that is in no table fails the whole
+    transaction. Promoting records who reviewed it and stamps a course's published_at the first
+    time. The publish-order checks run at COMMIT, so a meditation another published course still
+    holds cannot be unpublished here.
     """
     if not ids:
         raise ValueError("Name at least one content id")
@@ -273,23 +426,45 @@ def status_sql(ids, status, reviewed_by):
         assignment = "status = 'draft', reviewed_by = NULL"
     else:
         raise ValueError(f"Unknown status: {status}")
+    # Every id is carried with its table, and each UPDATE takes only its own table's ids: ids are
+    # unique per table, so an unscoped "WHERE id IN" could move another table's row that shares one.
+    named = " + ".join(f"(EXISTS (SELECT 1 FROM public.{EXAMPLE_TABLES[t]} x WHERE x.id = i.id))::int"
+                       for t in STATUS_ORDER)
     return "\n".join([
         "BEGIN;",
-        f"CREATE TEMP TABLE _example_ids ON COMMIT DROP AS SELECT unnest(ARRAY[{listed}]::text[]) AS id;",
-        "DO $$ DECLARE v_missing text; BEGIN SELECT i.id INTO v_missing FROM pg_temp._example_ids i "
+        f"CREATE TEMP TABLE _example_named ON COMMIT DROP AS SELECT unnest(ARRAY[{listed}]::text[]) AS id;",
+        "DO $$ DECLARE v_missing text; BEGIN SELECT i.id INTO v_missing FROM pg_temp._example_named i "
         "WHERE NOT EXISTS (SELECT 1 FROM public.example_courses x WHERE x.id = i.id) "
         "AND NOT EXISTS (SELECT 1 FROM public.example_meditations x WHERE x.id = i.id) "
-        "AND NOT EXISTS (SELECT 1 FROM public.example_chunks x WHERE x.id = i.id) LIMIT 1; "
-        "IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'example_unknown_id' USING DETAIL = v_missing; END IF; END $$;",
-        "INSERT INTO pg_temp._example_ids SELECT unnest(c.meditation_ids) FROM public.example_courses c "
-        "WHERE c.id IN (SELECT id FROM pg_temp._example_ids);",
-        "INSERT INTO pg_temp._example_ids SELECT c.id FROM public.example_chunks c "
-        "WHERE c.meditation_id IN (SELECT id FROM pg_temp._example_ids);",
-        f"UPDATE public.example_chunks SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids);",
-        f"UPDATE public.example_meditations SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids);",
+        "AND NOT EXISTS (SELECT 1 FROM public.example_chunks x WHERE x.id = i.id) "
+        "AND NOT EXISTS (SELECT 1 FROM public.example_talks x WHERE x.id = i.id) "
+        "AND NOT EXISTS (SELECT 1 FROM public.example_course_sessions x WHERE x.id = i.id) LIMIT 1; "
+        "IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'example_unknown_id' USING DETAIL = v_missing; END IF; "
+        "SELECT i.id INTO v_missing FROM pg_temp._example_named i "
+        "JOIN public.example_course_sessions x ON x.id = i.id LIMIT 1; "
+        "IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'example_session_id: % is a course session; promote or "
+        "unpublish its course, and its sessions move with it', v_missing; END IF; "
+        f"SELECT i.id INTO v_missing FROM pg_temp._example_named i WHERE {named} > 1 LIMIT 1; "
+        "IF v_missing IS NOT NULL THEN RAISE EXCEPTION 'example_ambiguous_id: % names rows in more than one "
+        "catalog table', v_missing; END IF; END $$;",
+        "CREATE TEMP TABLE _example_ids (tbl text NOT NULL, id text NOT NULL) ON COMMIT DROP;",
+        *(f"INSERT INTO pg_temp._example_ids SELECT '{t}', x.id FROM public.{EXAMPLE_TABLES[t]} x "
+          "WHERE x.id IN (SELECT id FROM pg_temp._example_named);" for t in ("courses", "meditations", "talks", "chunks")),
+        "INSERT INTO pg_temp._example_ids SELECT 'meditations', unnest(c.meditation_ids) FROM public.example_courses c "
+        "WHERE c.id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'courses');",
+        "INSERT INTO pg_temp._example_ids SELECT 'sessions', s.id FROM public.example_course_sessions s "
+        "WHERE s.course_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'courses');",
+        "INSERT INTO pg_temp._example_ids SELECT 'talks', s.talk_id FROM public.example_course_sessions s "
+        "WHERE s.id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'sessions') AND s.talk_id IS NOT NULL;",
+        "INSERT INTO pg_temp._example_ids SELECT 'chunks', c.id FROM public.example_chunks c "
+        "WHERE c.meditation_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'meditations');",
+        f"UPDATE public.example_chunks SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'chunks');",
+        f"UPDATE public.example_meditations SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'meditations');",
+        f"UPDATE public.example_talks SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'talks');",
         f"UPDATE public.example_courses SET {assignment}"
         + (", published_at = coalesce(published_at, now())" if status == "published" else "")
-        + " WHERE id IN (SELECT id FROM pg_temp._example_ids);",
+        + " WHERE id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'courses');",
+        f"UPDATE public.example_course_sessions SET {assignment} WHERE id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'sessions');",
         "COMMIT;",
     ]) + "\n"
 
@@ -402,7 +577,9 @@ def publish(rows, uploads, url, bucket, replace_published=False):
     if info.get("public") is not False:
         raise ValueError(f"Bucket {bucket} is public; Example audio must be in a private bucket")
     for name, path in uploads.items():
-        request(f"{url}/storage/v1/object/{quote(bucket)}/{name}", key, "POST", path.read_bytes(), "audio/mpeg")
+        # The bucket takes MP3 audio and PNG cover art (SAT-130), each sent as its own type.
+        content_type = "image/png" if name.endswith(".png") else "audio/mpeg"
+        request(f"{url}/storage/v1/object/{quote(bucket)}/{name}", key, "POST", path.read_bytes(), content_type)
     # Hash-addressed audio never overwrites a previous edition. Failed SQL may leave
     # unreferenced audio; retry the same manifest to finish, without deleting assets.
     run_sql(sql_for(rows, replace_published), env, database)

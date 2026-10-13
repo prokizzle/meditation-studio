@@ -117,6 +117,69 @@ source. A course cannot mix recorded and AI-voiced audio, in its meditations or 
 manifest-level `tenant` (default `example`) is the teacher's app key: rows are readable only in
 that app.
 
+**Course sessions, talks and cover art (SAT-130).** A course can be a list of sessions instead of
+a flat list of meditations. Each session plays an optional **talk** whole and then one of the
+manifest's meditations, and carries its own notice. Put the sessions at the top level of the
+manifest, beside `course` and `meditations`:
+
+```json
+{
+  "course": {"id": "example-foundations", "title": "Foundations of Awareness",
+             "description": "Eight sessions and a bonus.", "cover": "art/course.png"},
+  "meditations": [{
+    "id": "example-foundations-meditation-1",
+    "metadata": {"suggestedTitle": "Meditation 1"},
+    "sections": [
+      {"id": "example-foundations-meditation-1-01", "function": "intro", "audio": "audio/m1-01.mp3",
+       "transcript": "..."},
+      {"id": "example-foundations-meditation-1-02", "function": "closing", "audio": "audio/m1-02.mp3",
+       "transcript": "...", "groundingEnd": true}
+    ]
+  }],
+  "sessions": [{
+    "order": 1,
+    "id": "example-foundations-session-1",
+    "title": "Session 1",
+    "description": "What this session is about.",
+    "talk": {"id": "example-foundations-talk-1", "title": "Talk 1", "audio": "audio/talk-1.mp3",
+             "cover": "art/talk-1.png"},
+    "meditationId": "example-foundations-meditation-1",
+    "notice": "The notice App Compliance approved: not therapy; 988; SAMHSA 1-800-662-4357.",
+    "cover": "art/session-1.png"
+  }]
+}
+```
+
+- `order` runs 1, 2, 3 ... with no gaps or repeats; sessions play in that order, whatever their
+  position in the list. `id`, `title`, `meditationId` and `notice` are required; `description`
+  (default empty), `talk` and `cover` are optional. A bonus session is one with no `talk`.
+- `meditationId` names a meditation of the **same** manifest, each meditation is in exactly one
+  session, and every meditation of a sessioned manifest is in a session. Each session's meditation
+  must end on a grounding chunk: its last section carries `"groundingEnd": true` or
+  `"wrapRole": "grounding"` (with its `wrapGroup`).
+- A `talk` is one MP3 played whole, never split into sections. It becomes a `example_talks` row
+  (not a `example_meditations` row) whose `audio_url` names the uploaded file in the private
+  `example-content` bucket. Shipped app builds list every meditation they can read as a standalone
+  meditation, so a talk kept among the meditations would show up and play on its own, without its
+  session or notice; in its own table, old builds never see it. Its `source` defaults like a
+  meditation's, and a course still cannot mix recorded and AI-voiced audio, talks included.
+- The course's `meditation_ids` lists the sessions' meditations in session order, so app builds
+  that only read `meditation_ids` play every meditation as a lesson of a flat course. Rows go to
+  `example_course_sessions` and `example_talks`, which `--promote` and `--unpublish` carry with their
+  course. Name the **course**: a session id is refused (`example_session_id`), since a session moves
+  only with its course. A republished course replaces its session list: a session no longer listed
+  is deleted, and a course republished without `sessions` has none.
+- `cover` (course, session, talk or meditation) is a 1024x1024 PNG inside the manifest's
+  directory. It is uploaded, hash-addressed, to `example-content` and stored as
+  `storage://example-content/example/<sha256>.png` in `cover_asset`. The app can read it only where
+  it can read the row that names it. A republish never clears a cover: a row whose manifest names
+  no `cover` keeps the one it has (change or remove a cover by naming a new one, or in SQL).
+- **Promotion gate.** Shipped builds (before the SAT-135 client) do not show sessions, talks or
+  the session notice: they play a sessioned course's meditations as a flat course. Publish it as
+  drafts freely (only listed reviewers hear drafts), but do not `--promote` a sessioned course
+  until the SAT-135 client is the minimum supported Example build, or App Compliance has accepted
+  the flat, notice-less presentation for older builds.
+
 ```sh
 # Validates every file and measures actual MP3 durations; no network or credentials needed.
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --url https://PROJECT.supabase.co
@@ -125,13 +188,18 @@ python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --live
 
 # After Nick and the teacher have heard the drafts in the app, publish them (a course brings its
-# meditations, a meditation its sections), or take published content back to draft:
+# meditations and its sessions, a session its talk, a meditation its sections), or take published
+# content back to draft:
 python3 tools/meditation-pipeline/publish.py --promote example-<course-id> --reviewed-by "<who reviewed>" --live
 python3 tools/meditation-pipeline/publish.py --unpublish example-<course-id> --live
 ```
 
-The dry run prints the exact catalog rows. The live run uploads hash-addressed MP3s to the
-private `example-content` bucket and atomically upserts `meditations`, `chunks`, and `courses` using `psql`. Re-running
+The dry run prints the exact catalog rows. The live run uploads hash-addressed MP3s and PNG covers to the
+private `example-content` bucket and atomically upserts, in this order, `example_meditations`,
+`example_talks`, `example_chunks`, `example_courses` and `example_course_sessions` using `psql`
+(`WRITE_ORDER` in `publish.py`). A catalog id names one row across those five tables: the
+migration's id guard refuses an id another table holds, and promote and unpublish move each
+table's rows by that table's own ids. Re-running
 with stable IDs updates the same content and removes obsolete sections only for included
 meditations. Removing a meditation from a course removes its membership, not its catalog
 entry. Templates absent from a later manifest are not deleted. Failed database writes
