@@ -11,10 +11,31 @@ Run from the GoodParts repository root. Python dependencies stay inside this too
 there is no app dependency or lockfile change. Install ffmpeg (includes ffprobe)
 and PostgreSQL's `psql` client through your usual system package manager.
 
+The install needs Python 3.10 or newer and, on a Mac, macOS 14 or newer on Apple silicon: the
+locked torch (2.14) publishes no wheel for Python 3.9, for macOS 13 or for Intel Macs, so the
+install stops there rather than fall back to an older torch with known advisories. macOS's own
+`/usr/bin/python3` is 3.9; use a newer interpreter (mise, Homebrew or uv).
+
 ```sh
+python3 --version   # 3.10 or newer
 python3 -m venv tools/meditation-pipeline/.venv
-tools/meditation-pipeline/.venv/bin/pip install -r tools/meditation-pipeline/requirements.txt
+tools/meditation-pipeline/.venv/bin/pip install --require-hashes -r tools/meditation-pipeline/requirements.txt
 ```
+
+`requirements.txt` is a lock: every package, direct or not, pinned to one version with its
+hashes, so every operator machine gets the same, audited set (GOO-805). `--require-hashes`
+refuses any file that does not match. Do not edit the lock by hand; change `requirements.in`,
+which lists the direct dependencies, and regenerate:
+
+```sh
+uv pip compile tools/meditation-pipeline/requirements.in --universal --python-version 3.10 \
+  --generate-hashes -o tools/meditation-pipeline/requirements.txt
+uvx pip-audit -r tools/meditation-pipeline/requirements.txt
+```
+
+`--universal` keeps one lock for macOS and Linux: its Linux-only entries (the NVIDIA CUDA
+packages torch pulls on Linux) carry markers, so a Mac skips them. Re-run the checks below from
+a fresh venv before committing a new lock.
 
 Provide `ELEVENLABS_API_KEY` in the environment for transcription/TTS. For publishing,
 provide `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `DATABASE_URL` for the **same**
@@ -46,13 +67,13 @@ boundaries use milliseconds. [ElevenLabs word timestamps](https://elevenlabs.io/
 arrive in seconds and are converted before grouping. `vad.py recording.mp3 -o vad.json`
 is optional. It decodes, downmixes and resamples the recording to 16 kHz mono with the
 system `ffmpeg`, then runs Silero VAD from the `silero-vad` PyPI package pinned in
-`requirements.txt`. Nothing is downloaded from GitHub at run time, and neither `torchaudio`
+`requirements.in` and locked in `requirements.txt`. Nothing is downloaded from GitHub at run time, and neither `torchaudio`
 nor TorchCodec is used, so no `DYLD_*` library path is needed. Keep `silero-vad` installed
 **without extras**: `silero-vad[audio]` and `silero-vad[all]` pull `torchaudio<2.10` and
 `torchcodec` back in. PyTorch may print two harmless warnings on stderr: "Failed to
 initialize NumPy", since NumPy is not a dependency, and a `FutureWarning` that
 `torch.jit.load` is deprecated, which is how `silero-vad` 6.2.3 loads its model. That
-deprecation is why `requirements.txt` caps `torch` below 2.15. If `ffmpeg` is missing, `vad.py` exits with an install hint;
+deprecation is why `requirements.in` caps `torch` below 2.15. If `ffmpeg` is missing, `vad.py` exits with an install hint;
 the process-meditation skill's `--skip-vad` skips this step.
 
 ## Manifest and publishing

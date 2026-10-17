@@ -3,7 +3,7 @@
 The unit tests fake `torch`, `silero_vad` and the ffmpeg subprocess: no network, no model.
 `VadEndToEndTest` runs the real ffmpeg decode and the real Silero model on a small WAV
 generated into a temporary directory; it is skipped only when ffmpeg or torch (with the
-PyPI `silero-vad` package from requirements.txt) is not installed.
+PyPI `silero-vad` package from the requirements.txt lock) is not installed.
 """
 import importlib.util
 import json
@@ -21,7 +21,33 @@ from unittest.mock import Mock, patch
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 VAD_PATH = os.path.join(TOOL_DIR, "vad.py")
-REQUIREMENTS_PATH = os.path.join(TOOL_DIR, "requirements.txt")
+REQUIREMENTS_IN_PATH = os.path.join(TOOL_DIR, "requirements.in")
+REQUIREMENTS_LOCK_PATH = os.path.join(TOOL_DIR, "requirements.txt")
+
+
+def _direct_requirements():
+    """requirements.in's requirement lines, comments and blanks dropped."""
+    with open(REQUIREMENTS_IN_PATH, encoding="utf-8") as f:
+        lines = [ln.split("#", 1)[0].strip() for ln in f]
+    return [ln for ln in lines if ln]
+
+
+def _locked_requirements():
+    """requirements.txt's entries as (pin, hashes): continuation lines joined, comments dropped."""
+    with open(REQUIREMENTS_LOCK_PATH, encoding="utf-8") as f:
+        text = f.read().replace("\\\n", " ")
+    entries = []
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        entries.append((parts[0].rstrip(";"), [p for p in parts if p.startswith("--hash=sha256:")]))
+    return entries
+
+
+def _version(text):
+    return tuple(int(n) for n in re.findall(r"\d+", text)[:3])
 SAMPLE_RATE = 16000
 
 
@@ -182,19 +208,39 @@ class VadUnitTest(unittest.TestCase):
             self.assertIsNone(match, f"vad.py must not contain {pattern!r}")
 
     def test_requirements_cap_torch_below_an_unverified_major_line(self):
-        with open(REQUIREMENTS_PATH, encoding="utf-8") as f:
-            lines = [ln.split("#", 1)[0].strip() for ln in f]
-        torch_lines = [ln for ln in lines if re.match(r"torch\b(?!audio)", ln)]
+        torch_lines = [ln for ln in _direct_requirements() if re.match(r"torch\b(?!audio)", ln)]
         self.assertEqual(len(torch_lines), 1, torch_lines)
         self.assertIn("<", torch_lines[0], "torch needs an upper bound: silero-vad loads via torch.jit")
+        # GOO-805: 2.13 is the first torch without PYSEC-2025-194 (CVE-2025-3000).
+        self.assertIn(">=2.13", torch_lines[0])
 
     def test_requirements_pin_silero_vad_from_pypi_without_extras(self):
-        with open(REQUIREMENTS_PATH, encoding="utf-8") as f:
-            lines = [ln.split("#", 1)[0].strip() for ln in f]
-        requirements = [ln for ln in lines if ln]
+        requirements = _direct_requirements()
         self.assertIn("silero-vad==6.2.3", requirements)
         self.assertFalse(any(re.match(r"silero-vad\s*\[", r) for r in requirements))
         self.assertFalse(any(r.startswith("torchaudio") for r in requirements))
+
+    def test_lock_pins_every_package_exactly_with_hashes(self):
+        # GOO-805: `pip install --require-hashes` refuses a lock entry without one.
+        entries = _locked_requirements()
+        self.assertGreater(len(entries), 0)
+        for pin, hashes in entries:
+            self.assertRegex(pin, r"^[A-Za-z0-9._-]+==[^=]+$", pin)
+            self.assertTrue(hashes, f"{pin} has no --hash")
+
+    def test_lock_holds_every_direct_dependency(self):
+        locked = {pin.split("==")[0].lower() for pin, _ in _locked_requirements()}
+        for requirement in _direct_requirements():
+            name = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower()
+            self.assertIn(name, locked, f"{name} is in requirements.in but not locked")
+
+    def test_lock_resolves_torch_inside_the_verified_line_and_no_torchaudio(self):
+        pins = dict(pin.split("==") for pin, _ in _locked_requirements())
+        self.assertGreaterEqual(_version(pins["torch"]), (2, 13, 0))
+        self.assertLess(_version(pins["torch"]), (2, 15, 0))
+        self.assertEqual(pins["silero-vad"], "6.2.3")
+        self.assertNotIn("torchaudio", pins)
+        self.assertNotIn("torchcodec", pins)
 
 
 def _has_real_vad_stack():
