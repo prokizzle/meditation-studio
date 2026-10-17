@@ -300,6 +300,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Dry run only", result.stdout)
 
+    def test_chunk_built_meditation_duration_is_floored_at_ten_minutes(self):
+        # SAT-143: chunks plus silences run at least 10:00; speech longer than that sets it alone.
+        self.assertEqual(publish.CHUNK_SESSION_FLOOR_SECONDS, 600)
+        self.assertEqual(publish.MIN_FLOORED_CHUNKS, 2)
+        manifest = bundle()
+        manifest["meditations"][0]["sections"].append({"id": "example-test-body", "function": "body",
+            "audio": "002.mp3", "transcript": "Notice the breath."})
+        for speech in (3, 700):
+            with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=speech):
+                directory = Path(tmp)
+                (directory / "001.mp3").write_bytes(b"test")
+                (directory / "002.mp3").write_bytes(b"test2")
+                rows, _ = publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
+                mid = rows["meditations"][0]["id"]
+                total = sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid)
+                self.assertEqual(rows["meditations"][0]["duration"], max(total, 600), f"speech {speech}s")
+
+    def test_one_section_meditation_keeps_its_recorded_length(self):
+        # SAT-143 review: Android adds silence only between chunks, so a lone chunk ends with its
+        # speech. The catalog lists it at that length, as the app does (chunkFloor.ts).
+        with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=240):
+            directory = Path(tmp)
+            (directory / "001.mp3").write_bytes(b"test")
+            rows, _ = publish.prepare(bundle(), directory, "https://example.supabase.co", "example-content")
+            self.assertEqual(rows["meditations"][0]["duration"], 240)
+
     def test_manifest_mapping_validation_and_bucket_must_be_private(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(publish, "duration", return_value=3):
             directory = Path(tmp)
@@ -308,6 +334,7 @@ class PipelineTest(unittest.TestCase):
             manifest["templates"] = [{"id": "example-rescue", "function": "body", "isRescue": True,
                 "audio": "001.mp3", "transcript": "Come back."}]
             rows, uploads = publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
+            # SAT-143: one section is never floored; it plays as recorded.
             self.assertEqual(rows["meditations"][0]["duration"], 3)
             self.assertEqual(rows["chunks"][1]["function"], "rescue")
             self.assertIsNone(rows["chunks"][1]["meditation_id"])

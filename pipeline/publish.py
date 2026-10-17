@@ -46,6 +46,15 @@ def duration(path):
 
 # SAT-124: Studio's chunk tags (SAT-123), checked here as the database checks them
 # (backend/supabase/migrations/*_example_chunk_tags.sql) so a bad manifest stops before any upload.
+# SAT-143: a chunk-built meditation runs at least 10 minutes, chunks plus the silences the player
+# spreads between them. Its duration is the session length, so the catalog lists it at no less.
+# Whole-audio meditations and talks keep their recorded length. Mirrors the app's
+# CHUNK_SESSION_FLOOR_MS (apps/becomingone/src/playback/chunkFloor.ts).
+CHUNK_SESSION_FLOOR_SECONDS = 600
+# A one-section meditation keeps its recorded length: Android adds silence only between chunks,
+# so it cannot play past the speech. Mirrors the app's MIN_FLOORED_CHUNKS.
+MIN_FLOORED_CHUNKS = 2
+
 SOURCES = ("recorded", "ai_voice")
 DEPTHS = ("standard", "deeper")
 WRAP_ROLES = ("check_in", "permission", "deeper", "grounding")
@@ -146,6 +155,12 @@ def ends_on_grounding(chunks, section):
     return tag or chunks[-1]["wrap_role"] == "grounding"
 
 
+def session_duration(chunk_durations):
+    """A chunk-built meditation's listed length: its speech, floored at 10:00 from two chunks (SAT-143)."""
+    speech = sum(chunk_durations)
+    return max(CHUNK_SESSION_FLOOR_SECONDS, speech) if len(chunk_durations) >= MIN_FLOORED_CHUNKS else speech
+
+
 def prepare(manifest, directory, url, bucket):
     """Validate the whole bundle and measure audio before any remote operation."""
     directory = directory.resolve()
@@ -219,7 +234,7 @@ def prepare(manifest, directory, url, bucket):
         rows["meditations"].append({
             "id": mid, "title": required_text(metadata["suggestedTitle"]),
             "theme": ", ".join(metadata.get("themes") or []), "has_chunks": True,
-            "duration": sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid),
+            "duration": session_duration([c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid]),
             "author": required_text(meditation.get("author") or "Example Teacher"),
             "status": "draft", "reviewed_by": None, "tenant": tenant, "source": source,
             # None keeps the cover the row already has (sql_for); a manifest never clears one.
