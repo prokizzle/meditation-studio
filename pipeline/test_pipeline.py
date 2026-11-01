@@ -301,9 +301,13 @@ class PipelineTest(unittest.TestCase):
         self.assertIn("Dry run only", result.stdout)
 
     def test_chunk_built_meditation_duration_is_floored_at_ten_minutes(self):
-        # SAT-143: chunks plus silences run at least 10:00; speech longer than that sets it alone.
+        # SAT-143: chunks plus silences run at least 10:00; speech longer than that sets it, with
+        # five seconds between each pair of chunks (SAT-142).
         self.assertEqual(publish.CHUNK_SESSION_FLOOR_SECONDS, 600)
         self.assertEqual(publish.MIN_FLOORED_CHUNKS, 2)
+        self.assertEqual(publish.MIN_CHUNK_GAP_SECONDS, 5)
+        # Review of #1225 (Nick, 2026-11-01): the closing bell's gap and ring, kept bell on or off.
+        self.assertEqual(publish.CLOSING_BELL_RESERVE_SECONDS, 13)
         manifest = bundle()
         manifest["meditations"][0]["sections"].append({"id": "example-test-body", "function": "body",
             "audio": "002.mp3", "transcript": "Notice the breath."})
@@ -314,8 +318,11 @@ class PipelineTest(unittest.TestCase):
                 (directory / "002.mp3").write_bytes(b"test2")
                 rows, _ = publish.prepare(manifest, directory, "https://example.supabase.co", "example-content")
                 mid = rows["meditations"][0]["id"]
-                total = sum(c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid)
-                self.assertEqual(rows["meditations"][0]["duration"], max(total, 600), f"speech {speech}s")
+                own = [c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid]
+                expected = max(sum(own) + 5 * (len(own) - 1) + 13, 600)
+                self.assertEqual(rows["meditations"][0]["duration"], expected, f"speech {speech}s")
+                if speech == 700:
+                    self.assertEqual(expected, 1418)
 
     def test_one_section_meditation_keeps_its_recorded_length(self):
         # SAT-143 review: Android adds silence only between chunks, so a lone chunk ends with its

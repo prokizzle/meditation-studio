@@ -54,6 +54,14 @@ CHUNK_SESSION_FLOOR_SECONDS = 600
 # A one-section meditation keeps its recorded length: Android adds silence only between chunks,
 # so it cannot play past the speech. Mirrors the app's MIN_FLOORED_CHUNKS.
 MIN_FLOORED_CHUNKS = 2
+# SAT-142: at least five seconds of silence between two chunks, so a meditation whose speech
+# leaves less room runs longer than its speech, and is listed at that length. Mirrors the app's
+# MIN_CHUNK_GAP_MS (apps/becomingone/src/playback/chunkFloor.ts).
+MIN_CHUNK_GAP_SECONDS = 5
+# The closing bell's room, its gap and its 8 s ring, kept whether the listener's bell rings or not
+# (review of #1225, Nick 2026-11-01). Mirrors CLOSING_BELL_RESERVE_MS
+# (apps/becomingone/src/playback/chunkFloor.ts).
+CLOSING_BELL_RESERVE_SECONDS = 13
 
 SOURCES = ("recorded", "ai_voice")
 DEPTHS = ("standard", "deeper")
@@ -156,9 +164,13 @@ def ends_on_grounding(chunks, section):
 
 
 def session_duration(chunk_durations):
-    """A chunk-built meditation's listed length: its speech, floored at 10:00 from two chunks (SAT-143)."""
+    """A chunk-built meditation's listed length: from two chunks, its speech plus the minimum gaps
+    (SAT-142) and the closing bell's room, floored at 10:00 (SAT-143); a lone chunk, its speech."""
     speech = sum(chunk_durations)
-    return max(CHUNK_SESSION_FLOOR_SECONDS, speech) if len(chunk_durations) >= MIN_FLOORED_CHUNKS else speech
+    if len(chunk_durations) < MIN_FLOORED_CHUNKS:
+        return speech
+    gaps = MIN_CHUNK_GAP_SECONDS * (len(chunk_durations) - 1)
+    return max(CHUNK_SESSION_FLOOR_SECONDS, speech + gaps + CLOSING_BELL_RESERVE_SECONDS)
 
 
 def prepare(manifest, directory, url, bucket):
