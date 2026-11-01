@@ -16,3 +16,6 @@ torch>=2.13,<2.15
 silero-vad==6.2.3
 elevenlabs>=2
 packaging>=21.0
+# Transitive (httpx, requests). 2026.10.18 drops the emSign roots whose intermediate CA keys were
+# compromised (GHSA-6q48-6c7w-9gw2).
+certifi>=2026.10.18
