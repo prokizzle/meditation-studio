@@ -379,6 +379,7 @@ class PipelineTest(unittest.TestCase):
         with patch.object(publish.subprocess, "check_output", return_value="0.4\n"):
             self.assertEqual(publish.duration(Path("talk.mp3")), 1)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
     def test_real_audio_and_offline_dry_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

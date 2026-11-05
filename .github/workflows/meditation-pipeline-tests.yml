@@ -1,0 +1,128 @@
+name: Meditation pipeline tests
+
+# tools/meditation-pipeline's unit tests (test_pipeline.py, test_static_catalog.py, test_vad.py)
+# cover publish.py's gap, floor and tag rules (SAT-142, SAT-143, SAT-124) and the static Example
+# catalog. Until goodparts-mw15 nothing ran them in CI; meditation-pipeline.yml only checks the
+# dependency lock. They need no third-party package: publish.py, static_catalog.py and
+# transcribe.py are standard library only, and the tests stub `elevenlabs`, `torch` and
+# `silero_vad` through sys.modules. Three groups skip on a plain runner, and the "Report skips"
+# step names each one so a skip is never silent:
+#   - ffmpeg: audio decoding and the audio-*.sh scripts, skipped when ffmpeg is not installed;
+#   - torch/silero-vad: the real Silero end-to-end check, which wants the hashed lock's torch
+#     (a multi-GB CUDA wheel on Linux) and is run by hand from the tool's .venv per the README;
+#   - RUN_POSTGRES_TESTS: the disposable PostgreSQL check, opt-in by design.
+# A skip for any other reason fails the job: it would be a test silently not running.
+#
+# A separate workflow from meditation-pipeline.yml because the two want different path filters
+# and a workflow has one filter: the lock check should not rerun on every .py edit. The filter
+# lists every file the suite reads (context/knowledge/patterns/read-set-path-filter.md), so a
+# lock change does run the tests: test_vad.py asserts the lock covers requirements.in.
+# Path-filtered because it is not a required check (see the header of ci.yml before making it
+# one).
+on:
+  pull_request:
+    paths:
+      - "tools/meditation-pipeline/*.py"
+      - "tools/meditation-pipeline/scripts/*.sh"
+      # test_vad.py checks that every requirements.in line is locked with hashes.
+      - "tools/meditation-pipeline/requirements.in"
+      - "tools/meditation-pipeline/requirements.txt"
+      # test_static_catalog.py checks the example-content Hosting site's directory.
+      - "backend/firebase/firebase.json"
+      - ".github/workflows/meditation-pipeline-tests.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "tools/meditation-pipeline/*.py"
+      - "tools/meditation-pipeline/scripts/*.sh"
+      # test_vad.py checks that every requirements.in line is locked with hashes.
+      - "tools/meditation-pipeline/requirements.in"
+      - "tools/meditation-pipeline/requirements.txt"
+      # test_static_catalog.py checks the example-content Hosting site's directory.
+      - "backend/firebase/firebase.json"
+      - ".github/workflows/meditation-pipeline-tests.yml"
+
+concurrency:
+  group: meditation-pipeline-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Not `ci`: a job's id is its check name, and `ci` is a required check that belongs to the
+  # mobile app's workflow (GOO-583).
+  meditation-pipeline-tests:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # The runner's own python3 and, if present, its ffmpeg. The README requires Python 3.10;
+      # an older interpreter would fail inside the suite with a syntax error, so fail here with
+      # the reason instead. ffmpeg is optional: its absence is reported, and the tests that need
+      # it skip (counted below).
+      - name: Toolchain
+        shell: bash
+        run: |
+          python3 --version
+          python3 -c 'import sys; ok = sys.version_info >= (3, 10); print("python ok" if ok else "python too old"); sys.exit(0 if ok else 1)' \
+            || { echo "::error::tools/meditation-pipeline needs Python 3.10 or newer on the runner (README); found $(python3 --version)."; exit 1; }
+          if command -v ffmpeg >/dev/null 2>&1; then
+            ffmpeg -version | head -1
+            echo "ffmpeg: present" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::notice::ffmpeg is not installed on this runner; the ffmpeg-gated tests are skipped and listed in the step summary."
+            echo "ffmpeg: absent (ffmpeg-gated tests skipped)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Exactly the README's command, verbose so every skip is printed with its reason. The log
+      # is kept for the report step; the exit status is unittest's.
+      - name: Unit tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py' -v 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+
+      # Every skipped test, with its reason, into the step summary; a reason outside the exact
+      # list below fails the job. The reasons are the suite's skipUnless messages verbatim; the
+      # comparison is on the reason alone, after "... skipped", so a test name cannot satisfy
+      # it. Runs after a failed suite too, so the summary still says what did not run.
+      - name: Report skips
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/unittest.log"
+          [ -f "$log" ] || { echo "no unittest log (the suite did not start)"; exit 0; }
+          # unittest prints the reason with repr(), so it is quoted with ' or, when it contains an
+          # apostrophe, with "; both are matched.
+          skipped=$(grep -E " \.\.\. skipped ['\"]" "$log" || true)
+          {
+            echo "## Skipped tests"
+            if [ -n "$skipped" ]; then
+              sed -E "s/^(.*) \.\.\. skipped ['\"](.*)['\"]$/- \1: \2/" <<<"$skipped"
+            else
+              echo "none"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          allowed="$RUNNER_TEMP/allowed-skip-reasons"
+          cat > "$allowed" <<'REASONS'
+          ffmpeg required
+          ffmpeg is not installed
+          torch/silero-vad not installed (tools/meditation-pipeline/.venv)
+          set RUN_POSTGRES_TESTS=1 for disposable PostgreSQL check
+          macOS `say` is not available to synthesize speech
+          REASONS
+          sed -i 's/^          //' "$allowed"
+          unexpected=$(sed -E "s/^.* \.\.\. skipped ['\"](.*)['\"]$/\1/" <<<"$skipped" | grep -Fxvf "$allowed" || true)
+          if [ -n "$skipped" ] && [ -n "$unexpected" ]; then
+            echo "::error::A test skipped for a reason this workflow does not expect; add the reason to the list in this step if it is legitimate, or make the test run:"
+            echo "$unexpected"
+            exit 1
+          fi

@@ -305,6 +305,9 @@ python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py'
 ```
 
 Tests use synthetic audio and mocked ElevenLabs/Storage; they make no paid API calls.
+CI runs this command on every change to the tool's `.py` files or `scripts/*.sh`
+(`.github/workflows/meditation-pipeline-tests.yml`, goodparts-mw15); its step summary lists
+every skipped test with its reason, and a skip for an unexpected reason fails the check.
 Run them with `tools/meditation-pipeline/.venv/bin/python` to include the VAD end-to-end
 checks, which decode generated audio with the real `ffmpeg` and run the real Silero model
 (speech synthesized with macOS `say` where available). Under a Python without `torch` and
