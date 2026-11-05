@@ -249,6 +249,55 @@ current tables have no columns for them. Durations are measured and rounded to i
 seconds to match the existing schema; spoken duration is not the intended session length.
 Do not claim those editorial fields or silence scheduling are available in the app.
 
+## Static catalog (goodparts-dfkb)
+
+Example Awareness Training reads its catalog from static files on Firebase Hosting, not from
+Supabase: one `catalog.json` plus the audio and covers under content-hash paths, on the Hosting
+site `example-content` of the Firebase project `goodparts-prod`
+(`https://example-content.web.app/catalog.json`). `static_catalog.py` writes that site's directory,
+`backend/firebase/hosting/example-content/`. `catalog.json` is committed; `audio/` and `covers/`
+are gitignored, re-fetched by hash before a deploy (`sync`), and kept in the bucket-free archive
+`~/worktrees/goodparts/example-audio-archive/` outside the repo.
+
+```sh
+# Write a reviewed manifest into the site directory (dry run without --write). A course brings its
+# meditations, sessions and talks; chunks, sessions and talks the manifest no longer names are
+# dropped; a row keeps its cover and a course its first published_at when the manifest names none.
+python3 tools/meditation-pipeline/static_catalog.py publish "tools/meditation-pipeline/output/<content-name>/manifest.json" --reviewed-by "<who reviewed>" --write
+
+# Take content out of the catalog: a course with its sessions, its meditations unless another
+# course holds them, their chunks, and talks no session names any more. Session ids are refused.
+python3 tools/meditation-pipeline/static_catalog.py unpublish example-<course-id> --write
+
+# Re-download every audio and cover file catalog.json names and the directory lacks, from the live site.
+python3 tools/meditation-pipeline/static_catalog.py sync
+
+# Check the live site: catalog.json parses, every named file answers and matches its sha256 name.
+python3 tools/meditation-pipeline/static_catalog.py check
+```
+
+There is no draft stage: everything in `catalog.json` is live once deployed, and only promoted
+content is written. The reviewer named in `--reviewed-by` is recorded in the commit and the pull
+request that publish the catalog, not in the document. Every path in the document is relative to
+it (`audio/<sha256>.mp3`, `covers/<sha256>.png`); the app resolves them against the URL it read.
+Chunk transcripts are not published (the app never shows them). `publish --write` refuses, before
+it changes anything, a catalog that names a file the directory lacks. A file the catalog stops
+naming survives one more write (a phone that read the previous catalog this run still plays), and
+goes on the write after that; make a second write before the deploy to drop it at once. Those
+grace files are listed in `retained.json`, committed beside `catalog.json`, so `sync` restores
+them on a clean checkout too. `unpublish` refuses a chunk, a session, an id two tables share, and
+a meditation or talk a surviving course holds: unpublish the course, or name it too. The Supabase
+reads page past PostgREST's `max_rows` cap.
+
+`import-supabase --write` filled the directory once from the Supabase catalog (every `published`
+row and the objects they name, each verified against the sha256 in its name). It reads
+`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` from the environment; `check --supabase` compares
+the live site with those rows. Both go when the Supabase project does.
+
+The deploy is the coordinator's, from `backend/firebase` (see its README): `sync` first, then
+`npx --yes firebase-tools@15.30.2 deploy --only hosting:example-content --project goodparts-prod`.
+After it, `check` against the live site, and a Example build plays a session from the hosted URL.
+
 ## Checks
 
 ```sh
