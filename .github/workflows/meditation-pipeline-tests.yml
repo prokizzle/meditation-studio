@@ -57,7 +57,7 @@ jobs:
   # Not `ci`: a job's id is its check name, and `ci` is a required check that belongs to the
   # mobile app's workflow (GOO-583).
   meditation-pipeline-tests:
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
