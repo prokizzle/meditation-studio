@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid
 from pathlib import Path
 from typing import Callable
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ROOT = Path(".meditation-studio") / "jobs"
 
@@ -54,17 +57,27 @@ class JobStore:
         def progress(fraction: float, message: str = "") -> None:
             self._update(job_id, progress=float(fraction), message=message)
 
-        def run() -> None:
+        def fail(exc: BaseException) -> None:
             try:
-                result = fn(progress)
-            except Exception as exc:  # job boundary: record, never crash the thread
                 self._update(
                     job_id,
                     state="failed",
                     error=f"{type(exc).__name__}: {exc}",
+                    result=None,
                 )
+            except Exception:  # state unwritable (disk full, permissions)
+                logger.exception("could not record failure for job %s", job_id)
+
+        def run() -> None:
+            try:
+                result = fn(progress)
+            except Exception as exc:  # job boundary: record, never crash the thread
+                fail(exc)
                 return
-            self._update(job_id, state="done", progress=1.0, result=result)
+            try:
+                self._update(job_id, state="done", progress=1.0, result=result)
+            except Exception as exc:  # e.g. result not JSON-serializable
+                fail(exc)
 
         threading.Thread(target=run, name=f"job-{job_id}", daemon=True).start()
         return job_id

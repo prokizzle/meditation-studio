@@ -75,3 +75,16 @@ def test_status_survives_new_store(tmp_path):
 def test_unsafe_job_id_is_unknown(tmp_path):
     with pytest.raises(KeyError):
         JobStore(tmp_path).status("../etc/passwd")
+
+
+def test_non_serializable_result_marks_failed(tmp_path):
+    store = JobStore(tmp_path)
+
+    def fn(progress):
+        return {"path": tmp_path / "out.wav"}
+
+    job_id = store.start("demo", fn)
+    st = wait_for(store, job_id)
+    assert st["state"] == "failed"
+    assert "TypeError" in st["error"]
+    assert st["result"] is None
