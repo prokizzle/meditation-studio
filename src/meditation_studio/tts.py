@@ -15,76 +15,20 @@ Requires ELEVENLABS_API_KEY environment variable.
 
 import argparse
 import json
-import os
 import sys
+from pathlib import Path
 
-from elevenlabs import ElevenLabs, VoiceSettings
-
-
-# Default voice settings for calm meditation delivery
-DEFAULT_SETTINGS = VoiceSettings(
-    stability=0.7,
-    similarity_boost=0.8,
-    style=0.3,
-    use_speaker_boost=True,
-)
-
-MODEL_ID = "eleven_multilingual_v2"
+from meditation_studio import providers
+from meditation_studio.providers import DEFAULT_VOICE_SETTINGS, ProviderError
 
 
-def get_client() -> ElevenLabs:
-    api_key = os.environ.get("ELEVENLABS_API_KEY")
-    if not api_key:
-        print("Error: ELEVENLABS_API_KEY not set", file=sys.stderr)
-        sys.exit(1)
-    return ElevenLabs(api_key=api_key)
-
-
-def resolve_voice_id(client: ElevenLabs, voice_name: str) -> str:
-    """Resolve a voice name to its ElevenLabs voice ID."""
-    voices = client.voices.get_all()
-    for voice in voices.voices:
-        if voice.name.lower() == voice_name.lower():
-            return voice.voice_id
-    print(f"Error: Voice '{voice_name}' not found", file=sys.stderr)
-    print("Available voices:", file=sys.stderr)
-    for voice in voices.voices:
-        cat = voice.category or "unknown"
-        print(f"  {voice.name} [{cat}]", file=sys.stderr)
-    sys.exit(1)
-
-
-def generate_speech(
-    client: ElevenLabs,
-    text: str,
-    voice_id: str,
-    output_path: str,
-    settings: VoiceSettings = DEFAULT_SETTINGS,
-) -> str:
-    """Generate speech and save to file. Returns output path."""
-    audio = client.text_to_speech.convert(
-        text=text,
-        voice_id=voice_id,
-        model_id=MODEL_ID,
-        voice_settings=settings,
-    )
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(output_path + ".partial", "wb") as f:
-        for chunk in audio:
-            f.write(chunk)
-
-    os.replace(output_path + ".partial", output_path)
-    return output_path
-
-
-def single_mode(client: ElevenLabs, voice_id: str, text: str, output: str, settings=DEFAULT_SETTINGS):
+def single_mode(client, voice: str, text: str, output: str, settings=None):
     """Generate a single audio file from text."""
-    path = generate_speech(client, text, voice_id, output, settings)
+    path = providers.synthesize(text, voice, Path(output), settings=settings, client=client)
     print(f"Generated: {path}", file=sys.stderr)
 
 
-def batch_mode(client: ElevenLabs, voice_id: str, sections_path: str, output_dir: str, settings=DEFAULT_SETTINGS):
+def batch_mode(client, voice: str, sections_path: str, output_dir: str, settings=None):
     """Generate audio for each section in a JSON file."""
     with open(sections_path) as f:
         sections = json.load(f)
@@ -95,16 +39,16 @@ def batch_mode(client: ElevenLabs, voice_id: str, sections_path: str, output_dir
     ):
         raise ValueError("Sections must be a nonempty array of objects with text")
 
-    os.makedirs(output_dir, exist_ok=True)
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     for i, section in enumerate(sections):
         num = f"{i + 1:03d}"
-        output_path = os.path.join(output_dir, f"{num}.mp3")
+        output_path = Path(output_dir) / f"{num}.mp3"
         name = section.get("name", f"Section {i + 1}")
         text = section["text"]
 
         print(f"  [{num}] {name}...", file=sys.stderr, end=" ", flush=True)
-        generate_speech(client, text, voice_id, output_path, settings)
+        providers.synthesize(text, voice, output_path, settings=settings, client=client)
         print("done", file=sys.stderr)
 
     print(f"Generated {len(sections)} sections in {output_dir}", file=sys.stderr)
@@ -128,20 +72,22 @@ def main():
     if args.text is not None and not args.text.strip():
         parser.error("--text must not be empty")
 
-    client = get_client()
-    voice_id = resolve_voice_id(client, args.voice)
+    settings = {
+        **DEFAULT_VOICE_SETTINGS,
+        "stability": args.stability,
+        "similarity_boost": args.similarity,
+        "style": args.style,
+    }
 
-    settings = VoiceSettings(
-        stability=args.stability,
-        similarity_boost=args.similarity,
-        style=args.style,
-        use_speaker_boost=True,
-    )
-
-    if args.text is not None:
-        single_mode(client, voice_id, args.text, args.output, settings)
-    else:
-        batch_mode(client, voice_id, args.sections, args.output, settings)
+    try:
+        client = providers.elevenlabs_client()
+        if args.text is not None:
+            single_mode(client, args.voice, args.text, args.output, settings)
+        else:
+            batch_mode(client, args.voice, args.sections, args.output, settings)
+    except ProviderError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

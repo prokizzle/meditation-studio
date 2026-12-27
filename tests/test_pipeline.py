@@ -14,7 +14,7 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
-from meditation_studio import publish
+from meditation_studio import providers, publish
 from meditation_studio.transcribe import build_segments
 
 HERE = Path(__file__).resolve().parent
@@ -45,58 +45,43 @@ class PipelineTest(unittest.TestCase):
             {"startMs": 3000, "endMs": 3400, "text": "again"},
         ])
 
-    def test_transcribe_rejects_none_words_instead_of_crashing(self):
-        # result.words can come back None on an unexpected API response.
-        # Passing None straight to build_segments would TypeError on
-        # `for word in None`; transcribe.py must fail clearly instead.
-        fake_client = Mock()
-        fake_client.speech_to_text.convert.return_value = SimpleNamespace(words=None)
-        fake_sdk = SimpleNamespace(ElevenLabs=Mock(return_value=fake_client))
+    def test_transcribe_cli_rejects_none_words_instead_of_crashing(self):
+        # A None words list is a malformed response; the CLI must exit 1, not crash.
+        from meditation_studio import transcribe
+        from conftest import FakeClient
         with tempfile.TemporaryDirectory() as tmp:
             audio = Path(tmp) / "audio.mp3"
             audio.write_bytes(b"fake")
-            with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-                sys.modules.pop("meditation_studio.transcribe", None)
-                transcribe = importlib.import_module("meditation_studio.transcribe")
-                with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "fake"}), \
-                     patch.object(sys, "argv", ["transcribe.py", str(audio)]), \
-                     self.assertRaises(SystemExit) as ctx, \
-                     patch("sys.stderr"):
-                    transcribe.main()
+            with patch("meditation_studio.providers.elevenlabs_client", return_value=FakeClient(words=None)), \
+                 patch.object(sys, "argv", ["transcribe.py", str(audio)]), \
+                 self.assertRaises(SystemExit) as ctx, \
+                 patch("sys.stderr"):
+                transcribe.main()
         self.assertEqual(ctx.exception.code, 1)
 
     def test_tts_settings_reach_single_and_batch_and_failure_preserves_file(self):
-        fake_sdk = SimpleNamespace(ElevenLabs=Mock(), VoiceSettings=lambda **kw: kw)
-        with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-            sys.modules.pop("meditation_studio.tts", None)
-            tts = importlib.import_module("meditation_studio.tts")
+        from meditation_studio import tts
+        from conftest import FakeClient
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "001.mp3"
             sections = Path(tmp) / "sections.json"
             sections.write_text('[{"text": "All right."}]')
-            client = Mock()
-            client.text_to_speech.convert.return_value = [b"audio"]
+            client = FakeClient(voices=["Voice"])
             settings = {"stability": 0.2}
-            tts.single_mode(client, "voice", "Welcome", str(output), settings)
-            self.assertEqual(client.text_to_speech.convert.call_args.kwargs["voice_settings"], settings)
-            tts.batch_mode(client, "voice", str(sections), tmp, settings)
-            self.assertEqual(client.text_to_speech.convert.call_args.kwargs["voice_settings"], settings)
-            def interrupted():
-                yield b"partial"
-                raise RuntimeError("connection lost")
-            client.text_to_speech.convert.return_value = interrupted()
-            with self.assertRaises(RuntimeError):
-                tts.generate_speech(client, "Welcome", "voice", str(output))
+            tts.single_mode(client, "Voice", "Welcome", str(output), settings)
+            self.assertEqual(client.last_kwargs["voice_settings"].stability, 0.2)
+            self.assertEqual(output.read_bytes(), b"audio")
+            client.last_kwargs = None
+            tts.batch_mode(client, "Voice", str(sections), tmp, settings)
+            self.assertEqual(client.last_kwargs["voice_settings"].stability, 0.2)
+            failing = FakeClient(voices=["Voice"], fail_on_call=1)
+            with self.assertRaises(providers.ProviderError):
+                tts.single_mode(failing, "Voice", "Welcome", str(output))
             self.assertEqual(output.read_bytes(), b"audio")
 
     def test_tts_empty_text_is_rejected_not_routed_to_batch_mode(self):
-        # `--text ""` is falsy, so a truthiness check on args.text sent it to
-        # batch_mode with args.sections == None instead of honoring the
-        # mutually exclusive --text mode explicitly chosen on the CLI.
-        fake_sdk = SimpleNamespace(ElevenLabs=Mock(), VoiceSettings=lambda **kw: kw)
-        with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-            sys.modules.pop("meditation_studio.tts", None)
-            tts = importlib.import_module("meditation_studio.tts")
+        # `--text ""` is falsy; it must be rejected, not sent to batch mode.
+        from meditation_studio import tts
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "001.mp3"
             with patch.object(sys, "argv", ["tts.py", "--voice", "Test Voice", "--text", "", "-o", str(output)]), \

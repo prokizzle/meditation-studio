@@ -3,8 +3,10 @@
 
 import argparse
 import json
-import os
 import sys
+from pathlib import Path
+
+from meditation_studio import providers
 
 
 def build_segments(words):
@@ -70,38 +72,11 @@ def main():
     )
     args = parser.parse_args()
 
-    api_key = os.environ.get("ELEVENLABS_API_KEY")
-    if not api_key:
-        print("Error: ELEVENLABS_API_KEY environment variable is not set.", file=sys.stderr)
+    try:
+        segments = providers.transcribe(Path(args.audio_file))
+    except providers.ProviderError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
-
-    audio_path = args.audio_file
-    if not os.path.isfile(audio_path):
-        print(f"Error: Audio file not found: {audio_path}", file=sys.stderr)
-        sys.exit(1)
-
-    from elevenlabs import ElevenLabs
-
-    client = ElevenLabs(api_key=api_key)
-
-    with open(audio_path, "rb") as f:
-        result = client.speech_to_text.convert(
-            file=f,
-            model_id="scribe_v2",
-            timestamps_granularity="word",
-        )
-
-    if result.words is None:
-        # A None words list means the API returned no timing data at all (an
-        # unexpected/malformed response), not merely "no speech detected" —
-        # scribe_v2 represents silence as an empty list, not None. Surfacing
-        # this distinctly rather than treating it as zero segments keeps a
-        # broken transcription from silently masquerading as an empty but
-        # valid one downstream.
-        print(f"Error: No words returned for {audio_path}.", file=sys.stderr)
-        sys.exit(1)
-
-    segments = build_segments(result.words)
     output_json = json.dumps(segments, indent=2)
 
     if args.output:
