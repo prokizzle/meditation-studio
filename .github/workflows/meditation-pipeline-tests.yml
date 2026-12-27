@@ -2,23 +2,24 @@ name: Meditation pipeline tests
 
 # tools/meditation-pipeline's unit tests (test_pipeline.py, test_static_catalog.py, test_vad.py)
 # cover publish.py's gap, floor and tag rules (SAT-142, SAT-143, SAT-124) and the static Example
-# catalog. Until goodparts-mw15 nothing ran them in CI; meditation-pipeline.yml only checks the
-# dependency lock. They need no third-party package: publish.py, static_catalog.py and
+# catalog; meditation-pipeline.yml only checks the dependency lock. They need no third-party package: publish.py, static_catalog.py and
 # transcribe.py are standard library only, and the tests stub `elevenlabs`, `torch` and
 # `silero_vad` through sys.modules. Three groups skip on a plain runner, and the "Report skips"
 # step names each one so a skip is never silent:
 #   - ffmpeg: audio decoding and the audio-*.sh scripts, skipped when ffmpeg is not installed;
 #   - torch/silero-vad: the real Silero end-to-end check, which wants the hashed lock's torch
 #     (a multi-GB CUDA wheel on Linux) and is run by hand from the tool's .venv per the README;
-#   - RUN_POSTGRES_TESTS: the disposable PostgreSQL check, opt-in by design.
+#   - RUN_POSTGRES_TESTS: the disposable PostgreSQL check, opt-in by design;
+#   - goodparts-backend: the Hosting config check reads that repository's firebase.json, and the
+#     PostgreSQL check its migration; this workflow checks out only this repository.
 # A skip for any other reason fails the job: it would be a test silently not running.
 #
 # A separate workflow from meditation-pipeline.yml because the two want different path filters
 # and a workflow has one filter: the lock check should not rerun on every .py edit. The filter
 # lists every file the suite reads (context/knowledge/patterns/read-set-path-filter.md), so a
 # lock change does run the tests: test_vad.py asserts the lock covers requirements.in.
-# Path-filtered because it is not a required check (see the header of ci.yml before making it
-# one).
+# Path-filtered because it is not a required check. A skipped required check never reports and
+# blocks the merge, so drop the filter before making it one.
 on:
   pull_request:
     paths:
@@ -27,8 +28,6 @@ on:
       # test_vad.py checks that every requirements.in line is locked with hashes.
       - "tools/meditation-pipeline/requirements.in"
       - "tools/meditation-pipeline/requirements.txt"
-      # test_static_catalog.py checks the example-content Hosting site's directory.
-      - "backend/firebase/firebase.json"
       - ".github/workflows/meditation-pipeline-tests.yml"
   push:
     branches:
@@ -39,8 +38,6 @@ on:
       # test_vad.py checks that every requirements.in line is locked with hashes.
       - "tools/meditation-pipeline/requirements.in"
       - "tools/meditation-pipeline/requirements.txt"
-      # test_static_catalog.py checks the example-content Hosting site's directory.
-      - "backend/firebase/firebase.json"
       - ".github/workflows/meditation-pipeline-tests.yml"
 
 concurrency:
@@ -54,8 +51,7 @@ permissions:
   contents: read
 
 jobs:
-  # Not `ci`: a job's id is its check name, and `ci` is a required check that belongs to the
-  # mobile app's workflow (GOO-583).
+  # Not `ci`: a job's id is its check name, and `ci` belongs to ci.yml.
   meditation-pipeline-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -117,6 +113,7 @@ jobs:
           ffmpeg is not installed
           torch/silero-vad not installed (tools/meditation-pipeline/.venv)
           set RUN_POSTGRES_TESTS=1 for disposable PostgreSQL check
+          goodparts-backend checkout not found (set GOODPARTS_BACKEND_DIR)
           macOS `say` is not available to synthesize speech
           REASONS
           sed -i 's/^          //' "$allowed"
