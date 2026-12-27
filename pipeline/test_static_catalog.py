@@ -379,12 +379,12 @@ if __name__ == "__main__":
     unittest.main()
 
 
-FIREBASE_JSON = sc.BACKEND_DIR / "firebase" / "firebase.json"
+FIREBASE_JSON = sc.EXAMPLE_DIR / "firebase" / "firebase.json"
 
 
 class FirebaseHostingConfigTest(unittest.TestCase):
-    # firebase.json is in the goodparts-backend repository; without that checkout there is nothing to compare.
-    @unittest.skipUnless(FIREBASE_JSON.is_file(), "goodparts-backend checkout not found (set GOODPARTS_BACKEND_DIR)")
+    # The Hosting config is in the example-awareness repository; without that checkout there is nothing to compare.
+    @unittest.skipUnless(FIREBASE_JSON.is_file(), "example-awareness checkout not found (set EXAMPLE_AWARENESS_DIR)")
     def test_firebase_json_serves_the_site_directory_static_catalog_writes(self):
         import json as _json
 

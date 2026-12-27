@@ -114,6 +114,7 @@ jobs:
           torch/silero-vad not installed (tools/meditation-pipeline/.venv)
           set RUN_POSTGRES_TESTS=1 for disposable PostgreSQL check
           goodparts-backend checkout not found (set GOODPARTS_BACKEND_DIR)
+          example-awareness checkout not found (set EXAMPLE_AWARENESS_DIR)
           macOS `say` is not available to synthesize speech
           REASONS
           sed -i 's/^          //' "$allowed"
