@@ -28,7 +28,6 @@ dependencies = [
 ]
 
 [project.scripts]
-# meditation_studio.server arrives in a later task; the script is not runnable until then.
 meditation-studio-mcp = "meditation_studio.server:main"
 
 [dependency-groups]
