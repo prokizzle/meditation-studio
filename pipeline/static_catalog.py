@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """The Example Awareness Training catalog as files on Firebase Hosting (goodparts-dfkb).
 
-The site directory (default backend/firebase/hosting/example-content) holds catalog.json and the
+The site directory (default firebase/hosting/example-content in the goodparts-backend checkout
+that GOODPARTS_BACKEND_DIR names, else a sibling goodparts-backend checkout; or --site-dir) holds catalog.json and the
 content-hash-named audio and cover files it refers to. The app reads catalog.json and resolves
 each relative path against the catalog's URL. Everything in the directory is public and
 published: there is no draft stage here. Review a manifest's audio before publishing it.
 
-  python3 static_catalog.py publish output/<name>/manifest.json --reviewed-by "Nick, Reviewer" [--write]
+  python3 static_catalog.py publish output/<name>/manifest.json --reviewed-by "<who reviewed>" [--write]
   python3 static_catalog.py unpublish example-course-id [--write]
   python3 static_catalog.py import-supabase [--write]     SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
   python3 static_catalog.py sync                          fetch every asset the live catalog names
@@ -36,7 +37,10 @@ from urllib.request import Request, urlopen
 import publish
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_SITE_DIR = HERE.parent.parent / "backend" / "firebase" / "hosting" / "example-content"
+# The Hosting site lives in the goodparts-backend repository, not in this one: GOODPARTS_BACKEND_DIR
+# names that checkout, else a goodparts-backend checkout beside this repository is assumed.
+BACKEND_DIR = Path(os.environ.get("GOODPARTS_BACKEND_DIR") or HERE.parent.parent.parent / "goodparts-backend")
+DEFAULT_SITE_DIR = BACKEND_DIR / "firebase" / "hosting" / "example-content"
 DEFAULT_BASE_URL = "https://example-content.web.app"
 SCHEMA = 1
 CATALOG = "example"

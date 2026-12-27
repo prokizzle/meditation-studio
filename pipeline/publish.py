@@ -3,7 +3,7 @@
 
 Dry run:   python3 publish.py manifest.json --url https://PROJECT.supabase.co
 Drafts:    python3 publish.py manifest.json --url https://PROJECT.supabase.co --live
-Promote:   python3 publish.py --promote example-course-id --reviewed-by "Nick, Reviewer" --url ... --live
+Promote:   python3 publish.py --promote example-course-id --reviewed-by "<who reviewed>" --url ... --live
 Unpublish: python3 publish.py --unpublish example-course-id --url ... --live
 --live writes drafts only: listed reviewers hear them in the app, listeners do not, until --promote
 publishes them. Without --live every mode is a dry run that prints what it would do.
@@ -178,6 +178,8 @@ def prepare(manifest, directory, url, bucket):
     directory = directory.resolve()
     tenant = tenant_of(manifest)
     default_source = choice(manifest.get("source", "recorded"), SOURCES, "source")
+    # No built-in author: each meditation and talk names one, or the manifest's top-level author.
+    default_author = manifest.get("author")
     rows = {"meditations": [], "talks": [], "chunks": [], "courses": [], "sessions": []}
     uploads = {}
     seen = set()
@@ -247,7 +249,7 @@ def prepare(manifest, directory, url, bucket):
             "id": mid, "title": required_text(metadata["suggestedTitle"]),
             "theme": ", ".join(metadata.get("themes") or []), "has_chunks": True,
             "duration": session_duration([c["duration"] for c in rows["chunks"] if c["meditation_id"] == mid]),
-            "author": required_text(meditation.get("author") or "Example Teacher"),
+            "author": required_text(meditation.get("author") or default_author, f"author for {mid}"),
             "status": "draft", "reviewed_by": None, "tenant": tenant, "source": source,
             # None keeps the cover the row already has (sql_for); a manifest never clears one.
             "cover_asset": cover(meditation.get("cover")),
@@ -319,7 +321,7 @@ def sessions(manifest, rows, unique, mp3, cover, tenant, grounded, default_sourc
         rows["sessions"].append({
             "id": sid, "course_id": None, "order_index": session["order"],
             "title": required_text(session.get("title"), "session title"), "description": session.get("description") or "",
-            "talk_id": talk(session.get("talk"), rows, unique, mp3, cover, tenant, default_source),
+            "talk_id": talk(session.get("talk"), rows, unique, mp3, cover, tenant, default_source, manifest.get("author")),
             "meditation_id": mid, "notice": notice, "cover_asset": cover(session.get("cover")),
             "status": "draft", "reviewed_by": None, "tenant": tenant,
         })
@@ -327,7 +329,7 @@ def sessions(manifest, rows, unique, mp3, cover, tenant, grounded, default_sourc
         raise ValueError(f"Meditation {missing[0]} is in no session: a sessioned course plays every meditation in a session")
 
 
-def talk(entry, rows, unique, mp3, cover, tenant, default_source):
+def talk(entry, rows, unique, mp3, cover, tenant, default_source, default_author=None):
     """A talk: one recording played whole, a example_talks row; returns its id, or None."""
     if entry is None:
         return None
@@ -337,7 +339,7 @@ def talk(entry, rows, unique, mp3, cover, tenant, default_source):
     audio_url, path = mp3(entry["audio"])
     rows["talks"].append({
         "id": tid, "title": required_text(entry.get("title"), "talk title"),
-        "author": required_text(entry.get("author") or "Example Teacher"), "duration": duration(path),
+        "author": required_text(entry.get("author") or default_author, f"author for {tid}"), "duration": duration(path),
         "audio_url": audio_url, "cover_asset": cover(entry.get("cover")),
         "source": choice(entry.get("source", default_source), SOURCES, "source"),
         "status": "draft", "reviewed_by": None, "tenant": tenant,

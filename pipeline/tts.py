@@ -2,10 +2,10 @@
 """ElevenLabs Text-to-Speech for meditation content.
 
 Single mode:
-  tts.py --voice "Example Teacher" --text "Welcome." -o output.mp3
+  tts.py --voice "<voice name>" --text "Welcome." -o output.mp3
 
 Batch mode:
-  tts.py --voice "Example Teacher" --sections sections.json -o output/chunks/
+  tts.py --voice "<voice name>" --sections sections.json -o output/chunks/
 
 sections.json format:
   [{"name": "Welcome & Settling", "text": "Welcome to today's meditation..."}]
@@ -112,7 +112,7 @@ def batch_mode(client: ElevenLabs, voice_id: str, sections_path: str, output_dir
 
 def main():
     parser = argparse.ArgumentParser(description="ElevenLabs TTS for meditation content")
-    parser.add_argument("--voice", required=True, help="Voice name (e.g., 'Example Teacher')")
+    parser.add_argument("--voice", required=True, help="Name of a voice in the connected ElevenLabs account")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--text", help="Text to speak (single mode)")
     mode.add_argument("--sections", help="Path to sections JSON (batch mode)")

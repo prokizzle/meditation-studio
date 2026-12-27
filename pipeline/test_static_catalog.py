@@ -34,6 +34,7 @@ def bundle(course="example-course-a", day="example-day-1", talk=True):
                 section(f"{day}-close", "close.mp3", function="closing", groundingEnd=True)]
     manifest = {
         "course": {"id": course, "title": "Course A", "description": "Two days.", "cover": "course.png"},
+        "author": "Test Teacher",
         "meditations": [{"id": day, "metadata": {"suggestedTitle": "Day 1", "themes": ["awareness"]},
                          "sections": sections}],
         "sessions": [{"id": f"{course}-s1", "order": 1, "title": "Session 1", "meditationId": day,
@@ -233,7 +234,7 @@ class StaticCatalogTest(unittest.TestCase):
         rows = {
             "example_meditations": [
                 {"id": "example-day-1", "title": "Day 1", "theme": "awareness", "has_chunks": True, "duration": 600,
-                 "audio_url": None, "cover_asset": None, "mantra": None, "author": "Example Teacher",
+                 "audio_url": None, "cover_asset": None, "mantra": None, "author": "Test Teacher",
                  "ambient_url": None, "ambient_label": None, "status": "published"}],
             "example_chunks": [
                 {"id": "example-day-1-intro", "meditation_id": "example-day-1", "order_index": 0, "function": "intro",
@@ -378,11 +379,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+FIREBASE_JSON = sc.BACKEND_DIR / "firebase" / "firebase.json"
+
+
 class FirebaseHostingConfigTest(unittest.TestCase):
+    # firebase.json is in the goodparts-backend repository; without that checkout there is nothing to compare.
+    @unittest.skipUnless(FIREBASE_JSON.is_file(), "goodparts-backend checkout not found (set GOODPARTS_BACKEND_DIR)")
     def test_firebase_json_serves_the_site_directory_static_catalog_writes(self):
         import json as _json
 
-        firebase_json = sc.HERE.parent.parent / "backend" / "firebase" / "firebase.json"
+        firebase_json = FIREBASE_JSON
         hosting = _json.loads(firebase_json.read_text())["hosting"]
         site = next(h for h in hosting if h["site"] == "example-content")
         self.assertEqual((firebase_json.parent / site["public"]).resolve(), sc.DEFAULT_SITE_DIR.resolve())

@@ -1,13 +1,19 @@
-# Example Awareness Training content
+# Meditation content pipeline
 
-Migrated from `awareness-apps/.claude/skills/{process-meditation,generate-course,generate-templates}`
-and `awareness-tools/meditation-pipeline` on 2026-09-13. The original pipeline's
-Firebase publisher is replaced with a Supabase publisher for this monorepo's catalog.
-The seven plain-text source transcripts and the teacher's style guide are included.
+Tools that turn recordings or scripts into catalog content for the meditation apps: transcription
+(`transcribe.py`), voice activity detection (`vad.py`), text to speech (`tts.py`), audio helpers
+(`scripts/*.sh`), the Supabase publisher (`publish.py`) and the static catalog writer
+(`static_catalog.py`). The catalog they write is the Example Awareness Training one (`example_`
+tables, `example-` ids, the `example-content` bucket and Hosting site); the app that reads it lives in
+a separate, private repository.
+
+Migrated from an earlier standalone pipeline on 2026-09-13, whose Firebase publisher was replaced
+with a Supabase publisher. No source transcripts, style guide or voice is included: every author
+and voice is named by the operator (see "Manifest and publishing" and `tts.py --voice`).
 
 ## Setup
 
-Run from the GoodParts repository root. Python dependencies stay inside this tool;
+Run from this repository's root. Python dependencies stay inside this tool;
 there is no app dependency or lockfile change. Install ffmpeg (includes ffprobe)
 and PostgreSQL's `psql` client through your usual system package manager.
 
@@ -39,7 +45,7 @@ a fresh venv before committing a new lock.
 
 Provide `ELEVENLABS_API_KEY` in the environment for transcription/TTS. For publishing,
 provide `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `DATABASE_URL` for the **same**
-GoodParts Supabase project. Do not copy credentials from the old repository.
+Supabase project. Do not copy credentials from the old repository.
 `DATABASE_URL` needs catalog write privileges; `publish.py` parses it into the discrete
 libpq `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE` environment variables (and
 `PGSSLMODE`, if the URL sets `sslmode`) that `psql` actually reads, never passing the raw
@@ -49,16 +55,17 @@ control.
 
 ## Workflows
 
-The canonical skills live in `.agents/skills/`; `.claude/skills/` links to those same files.
+The agent skills below drove these tools in the monorepo; they are not part of this repository.
 
 - `process-meditation`: recording → timestamped transcription → reviewed sections → normalized audio.
 - `generate-course`: outline → scripts in the teacher's style → ElevenLabs audio → ordered course.
 - `generate-templates`: reusable intros, techniques, practice, rescues and closings.
 
-`tts.py --voice "Example Teacher" --sections sections.json -o output/chunks/` accepts
+`tts.py --voice "<voice name>" --sections sections.json -o output/chunks/` accepts
 an array of `{ "name": "Settling", "text": "All right..." }`. The default model is
 `eleven_multilingual_v2`; `--stability`, `--similarity`, and `--style` configure delivery.
-Voice names are resolved against the connected ElevenLabs account, not hardcoded IDs.
+`--voice` is required and has no default: it names a voice in the connected ElevenLabs
+account, resolved by name, not a hardcoded ID.
 Bracketed pacing notes belong in review copy, never in TTS input. Store desired pauses
 in the manifest; the current catalog does not automatically apply those notes.
 
@@ -83,12 +90,16 @@ are relative to the manifest. Keep IDs stable for updates; all IDs use the `exam
 prefix to avoid collisions with the existing catalog. A course manifest contains its
 **complete ordered list** of meditations, not an append operation.
 
+Every meditation and talk needs an author. Set `author` at the top level of the manifest for the
+whole bundle, or on a meditation or talk to override it; the publisher refuses a meditation or
+talk with neither, so no name is ever filled in for you.
+
 ```json
 {
   "course": {"id": "example-foundations", "title": "Awareness Foundations", "description": "A progressive practice."},
+  "author": "<teacher name>",
   "meditations": [{
     "id": "example-foundations-day-1",
-    "author": "Example Teacher",
     "metadata": {
       "suggestedTitle": "Day 1: Noticing",
       "description": "Begin with body awareness.",
@@ -208,7 +219,7 @@ python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<
 # After reviewing the exact target and content, write the same manifest as drafts:
 python3 tools/meditation-pipeline/publish.py "tools/meditation-pipeline/output/<content-name>/manifest.json" --live
 
-# After Nick and the teacher have heard the drafts in the app, publish them (a course brings its
+# After the reviewers have heard the drafts in the app, publish them (a course brings its
 # meditations and its sessions, a session its talk, a meditation its sections), or take published
 # content back to draft:
 python3 tools/meditation-pipeline/publish.py --promote example-<course-id> --reviewed-by "<who reviewed>" --live
@@ -255,9 +266,10 @@ Example Awareness Training reads its catalog from static files on Firebase Hosti
 Supabase: one `catalog.json` plus the audio and covers under content-hash paths, on the Hosting
 site `example-content` of the Firebase project `goodparts-prod`
 (`https://example-content.web.app/catalog.json`). `static_catalog.py` writes that site's directory,
-`backend/firebase/hosting/example-content/`. `catalog.json` is committed; `audio/` and `covers/`
-are gitignored, re-fetched by hash before a deploy (`sync`), and kept in the bucket-free archive
-`~/worktrees/goodparts/example-audio-archive/` outside the repo.
+`firebase/hosting/example-content/` in the goodparts-backend repository: set `GOODPARTS_BACKEND_DIR`
+to that checkout, or keep it beside this repository, or pass `--site-dir`. `catalog.json` is
+committed there; `audio/` and `covers/` are gitignored, re-fetched by hash before a deploy
+(`sync`), and kept in an archive outside the repository.
 
 ```sh
 # Write a reviewed manifest into the site directory (dry run without --write). A course brings its
@@ -294,7 +306,7 @@ row and the objects they name, each verified against the sha256 in its name). It
 `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` from the environment; `check --supabase` compares
 the live site with those rows. Both go when the Supabase project does.
 
-The deploy is the coordinator's, from `backend/firebase` (see its README): `sync` first, then
+The deploy is the coordinator's, from goodparts-backend's `firebase/` (see its README): `sync` first, then
 `npx --yes firebase-tools@15.30.2 deploy --only hosting:example-content --project goodparts-prod`.
 After it, `check` against the live site, and a Example build plays a session from the hosted URL.
 
@@ -306,12 +318,14 @@ python3 -m unittest discover -s tools/meditation-pipeline -p 'test_*.py'
 
 Tests use synthetic audio and mocked ElevenLabs/Storage; they make no paid API calls.
 CI runs this command on every change to the tool's `.py` files or `scripts/*.sh`
-(`.github/workflows/meditation-pipeline-tests.yml`, goodparts-mw15); its step summary lists
+(`.github/workflows/meditation-pipeline-tests.yml`); its step summary lists
 every skipped test with its reason, and a skip for an unexpected reason fails the check.
 Run them with `tools/meditation-pipeline/.venv/bin/python` to include the VAD end-to-end
 checks, which decode generated audio with the real `ffmpeg` and run the real Silero model
 (speech synthesized with macOS `say` where available). Under a Python without `torch` and
 `silero-vad`, or without `ffmpeg`, those checks are skipped and the mocked VAD tests still run.
+Two checks read files from a goodparts-backend checkout (`GOODPARTS_BACKEND_DIR`, else a sibling
+checkout) and skip without one: the Hosting config check and the database integration check.
 The optional database integration check starts and stops a disposable local PostgreSQL
 instance from the actual catalog table definitions. Put a full PostgreSQL installation
 (not just libpq clients) on PATH, then run:

@@ -18,12 +18,15 @@ import publish
 from transcribe import build_segments
 
 HERE = Path(__file__).resolve().parent
+# The catalog tables are defined by a migration in the goodparts-backend repository (see static_catalog.BACKEND_DIR).
+CATALOG_SCHEMA = Path(os.environ.get("GOODPARTS_BACKEND_DIR") or HERE.parents[1] / "goodparts-backend") \
+    / "supabase/migrations/20260913000002_example_awareness_catalog.sql"
 
 
 def bundle():
-    return {"course": {"id": "example-test", "title": "Test course"}, "meditations": [{
+    return {"course": {"id": "example-test", "title": "Test course"}, "author": "Test Teacher", "meditations": [{
         "id": "example-test-day-1", "metadata": {
-            "suggestedTitle": "the teacher's practice \\ '); DROP TABLE chunks; --", "themes": ["awareness"],
+            "suggestedTitle": "Teacher's practice \\ '); DROP TABLE chunks; --", "themes": ["awareness"],
         }, "sections": [{"id": "example-test-intro", "function": "intro", "audio": "001.mp3",
                          "transcript": "All right. Let's settle in."}],
     }]}
@@ -95,7 +98,7 @@ class PipelineTest(unittest.TestCase):
             tts = importlib.import_module("tts")
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "001.mp3"
-            with patch.object(sys, "argv", ["tts.py", "--voice", "Example Teacher", "--text", "", "-o", str(output)]), \
+            with patch.object(sys, "argv", ["tts.py", "--voice", "Test Voice", "--text", "", "-o", str(output)]), \
                  self.assertRaises(SystemExit) as ctx, \
                  patch("sys.stderr"):
                 tts.main()
@@ -265,15 +268,15 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(update_order, sorted(update_order))
 
     def test_promote_and_unpublish_sql(self):
-        sql = publish.status_sql(["example-test"], "published", "Nick and Reviewer")
+        sql = publish.status_sql(["example-test"], "published", "Reviewer One and Reviewer Two")
         self.assertTrue(sql.startswith("BEGIN;") and sql.rstrip().endswith("COMMIT;"))
         # A course brings its meditations, and a meditation its chunks.
         self.assertIn("unnest(c.meditation_ids)", sql)
         self.assertIn("c.meditation_id IN (SELECT id FROM pg_temp._example_ids WHERE tbl = 'meditations')", sql)
         self.assertIn("example_unknown_id", sql)
         # The reviewer's name is data, never SQL.
-        self.assertNotIn("Nick and Reviewer", sql)
-        self.assertIn("Nick and Reviewer".encode().hex(), sql)
+        self.assertNotIn("Reviewer One and Reviewer Two", sql)
+        self.assertIn("Reviewer One and Reviewer Two".encode().hex(), sql)
         self.assertIn("coalesce(published_at, now())", sql)
         draft = publish.status_sql(["example-test"], "draft", None)
         self.assertIn("status = 'draft', reviewed_by = NULL", draft)
@@ -405,6 +408,7 @@ class PipelineTest(unittest.TestCase):
             self.assertIn(b"durationMs", result.stderr)
 
     @unittest.skipUnless(os.environ.get("RUN_POSTGRES_TESTS") == "1", "set RUN_POSTGRES_TESTS=1 for disposable PostgreSQL check")
+    @unittest.skipUnless(CATALOG_SCHEMA.is_file(), "goodparts-backend checkout not found (set GOODPARTS_BACKEND_DIR)")
     def test_transaction_retry_update_and_rollback_on_real_schema(self):
         with tempfile.TemporaryDirectory(prefix="example-pg-") as tmp:
             directory = Path(tmp)
@@ -414,7 +418,7 @@ class PipelineTest(unittest.TestCase):
             try:
                 def sql(text, check=True):
                     return subprocess.run(["psql", "-X", "-h", tmp, "-d", "postgres", "-At", "-v", "ON_ERROR_STOP=1"], input=text, text=True, check=check, capture_output=True)
-                schema = (HERE.parents[1] / "backend/supabase/migrations/20260913000002_example_awareness_catalog.sql").read_text()
+                schema = CATALOG_SCHEMA.read_text()
                 sql(schema.split('-- Per-user tables.')[0].rsplit('-- ---------------------------------------------------------------------------', 1)[0])
                 # SAT-126's status and reviewed_by columns (the rest of that migration needs Supabase's
                 # auth and private schemas; the Supabase stack check covers it).
@@ -705,6 +709,7 @@ def sessioned():
                               "transcript": "Synthetic.", "groundingEnd": True}]}
     return {
         "course": {"id": "example-test", "title": "Test course", "description": "Synthetic.", "cover": "art/course.png"},
+        "author": "Test Teacher",
         "meditations": [meditation(1), meditation(2)],
         "sessions": [
             {"order": 1, "id": "example-test-s1", "title": "Session one", "description": "Begin.",
@@ -918,6 +923,17 @@ class SessionTest(unittest.TestCase):
         manifest["sessions"][1]["id"] = "example-test-talk-1"
         self.fails(manifest, "Duplicate ID: example-test-talk-1")
 
+    def test_a_meditation_or_talk_without_an_author_is_refused(self):
+        # No built-in author: a manifest names one, at the top level or per meditation and talk.
+        manifest = sessioned()
+        del manifest["author"]
+        manifest["meditations"][0]["author"] = "Test Teacher"
+        manifest["meditations"][1]["author"] = "Test Teacher"
+        self.fails(manifest, "Expected nonempty author for example-test-talk-1")
+        manifest["sessions"][0]["talk"]["author"] = "Test Teacher"
+        del manifest["meditations"][1]["author"]
+        self.fails(manifest, "Expected nonempty author for example-test-med-2")
+
     def test_null_optional_text_is_written_as_empty_or_its_default(self):
         # Sentry on #1033: an explicit null reached NOT NULL columns.
         manifest = sessioned()
@@ -929,8 +945,8 @@ class SessionTest(unittest.TestCase):
         rows, _ = self.prepare(manifest)
         self.assertEqual(rows["sessions"][0]["description"], "")
         self.assertEqual(rows["courses"][0]["description"], "")
-        self.assertEqual(rows["talks"][0]["author"], "Example Teacher")
-        self.assertEqual(rows["meditations"][0]["author"], "Example Teacher")
+        self.assertEqual(rows["talks"][0]["author"], "Test Teacher")
+        self.assertEqual(rows["meditations"][0]["author"], "Test Teacher")
         self.assertEqual(rows["meditations"][0]["theme"], "")
 
     def test_a_talk_its_course_no_longer_plays_is_removed_unless_another_session_holds_it(self):
