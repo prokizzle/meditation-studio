@@ -66,7 +66,10 @@ def transcribe(audio, *, client=None):
 
 
 def resolve_voice_id(client, voice_name):
-    voices = client.voices.get_all().voices
+    try:
+        voices = client.voices.get_all().voices
+    except Exception as exc:
+        raise ProviderError(f"Voice lookup failed: {exc}") from exc
     for voice in voices:
         if voice.name.lower() == voice_name.lower():
             return voice.voice_id

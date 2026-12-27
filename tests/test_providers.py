@@ -37,6 +37,19 @@ def test_unknown_voice(tmp_path):
     assert fake.calls == 0
 
 
+def test_voice_lookup_failure_is_provider_error(tmp_path):
+    fake = FakeClient(voices=["Aria"])
+
+    def boom():
+        raise RuntimeError("401 bad key")
+
+    fake.voices = SimpleNamespace(get_all=boom)
+    with pytest.raises(ProviderError, match="Voice lookup failed: 401 bad key"):
+        synthesize("Hello.", "Aria", tmp_path / "a.mp3", client=fake)
+    assert not (tmp_path / "a.mp3").exists()
+    assert fake.calls == 0
+
+
 def test_unknown_voice_lists_available(tmp_path):
     fake = FakeClient(voices=["Aria", "Bob"])
     with pytest.raises(ProviderError, match="Aria.*Bob"):
