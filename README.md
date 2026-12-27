@@ -22,7 +22,7 @@ the MCP server yourself (`uv run --project <repo> meditation-studio-mcp`, stdio)
 
 - [uv](https://docs.astral.sh/uv/) and Python 3.10 or newer. The plugin starts its server with `uv run`.
 - [ffmpeg](https://ffmpeg.org/) and ffprobe on your `PATH`.
-- `ELEVENLABS_API_KEY` in your environment, needed only to voice scripts. The key is never stored in the repo.
+- `ELEVENLABS_API_KEY` in your environment, needed to transcribe recordings and to voice scripts. The key is never stored in the repo.
 
 Tools fail before any work starts if the key is unset or ffmpeg is missing, and say what to fix.
 
@@ -49,6 +49,9 @@ writes the catalog unless you pass `write=True`.
 ## Formats
 
 The manifest and `catalog.json` formats are frozen at schema 1: see [docs/FORMATS.md](docs/FORMATS.md).
+The process-recording and build-course skills ship a copy at `references/FORMATS.md`, so they work
+when installed or copied outside this repo. Edit `docs/FORMATS.md` and copy it there; a test fails
+if the copies differ.
 
 ## Development
 

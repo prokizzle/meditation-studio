@@ -24,9 +24,9 @@ user and stop.
    approves every section.
 6. Call the `edit_audio` tool with `audio_path`, the approved `segments` and `out_dir`. It cuts one mp3
    per segment and levels each to -16 LUFS; pass `normalize: false` only if the user asks.
-7. Write the manifest at `<out_dir>/manifest.json` following `docs/FORMATS.md`: one meditation, a section
-   per segment with its `id`, `function` (`intro`, `body`, `rescue` or `closing`), `transcript` and
-   relative `audio` path. Set `author` from the user's answer. Ask for the id prefix before inventing
+7. Write the manifest at `<out_dir>/manifest.json` following `references/FORMATS.md` in this
+   skill's folder: one meditation, a section per segment with its `id`, `function` (`intro`, `body`,
+   `rescue` or `closing`), `transcript` and relative `audio` path. Set `author` from the user's answer. Ask for the id prefix before inventing
    ids.
 8. Offer the next step: the build-course skill, which publishes the manifest.
 

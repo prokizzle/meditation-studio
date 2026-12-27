@@ -123,3 +123,23 @@ def test_marketplace_json():
     market = json.loads((ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     assert market["name"] == "meditation-studio"
     assert [(p["name"], p["source"]) for p in market["plugins"]] == [("meditation-studio", "./")]
+
+
+SKILLS_NEEDING_FORMATS = ["process-recording", "build-course"]
+
+
+@pytest.mark.parametrize("name", SKILLS_NEEDING_FORMATS)
+def test_skill_ships_its_own_format_reference(name):
+    """An installed or copied skill runs outside this repo, so it reads the spec from its own folder."""
+    folder = ROOT / "skills" / name
+    text = (folder / "SKILL.md").read_text(encoding="utf-8")
+    assert "docs/FORMATS.md" not in text
+    assert "references/FORMATS.md" in text
+    shipped = folder / "references" / "FORMATS.md"
+    assert shipped.read_bytes() == (ROOT / "docs" / "FORMATS.md").read_bytes()
+
+
+def test_readme_says_the_key_is_needed_to_transcribe():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "needed only to voice" not in text
+    assert "transcribe" in text.split("## Setup", 1)[1].split("## ", 1)[0]

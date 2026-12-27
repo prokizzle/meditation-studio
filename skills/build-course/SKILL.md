@@ -23,8 +23,8 @@ Ask, one question at a time, and wait for each answer:
 
 ## Build
 
-1. Write or update the manifest as described in `docs/FORMATS.md`. Keep ids stable so a republish
-   updates rather than duplicates.
+1. Write or update the manifest as described in `references/FORMATS.md` in this skill's folder.
+   Keep ids stable so a republish updates rather than duplicates.
 2. Call the `build_course` tool with `manifest_path`, `catalog_dir`, `id_prefix` and `reviewed_by`, and
    leave `write` unset. This is a dry run. It reports the ids added, changed and removed, and the files
    it would write or delete.
