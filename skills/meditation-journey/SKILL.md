@@ -8,6 +8,11 @@ description: Use when the user wants to be guided end to end from an idea, scrip
 A guided, resumable journey in eight phases. It runs the other skills in order. It asks before every
 decision and records each choice in a tracker, so the user can stop and pick up later.
 
+If the Meditation Studio tools (`process_recording`, `voice_script`, `edit_audio`, `build_course`,
+`job_status`) are not available, the MCP server is not installed. Tell the user to install the
+plugin, or to add the server as the README at https://github.com/prokizzle/meditation-studio
+describes, and stop.
+
 ## First: a direct question gets a direct answer
 
 If the user asks something concrete ("how do I trim this file?", "what does the manifest need?"),

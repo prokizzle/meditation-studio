@@ -9,6 +9,11 @@ Turn one recording into reviewed sections and a manifest. The tools need `ELEVEN
 environment and ffmpeg on the PATH. If either is missing, the tool says what to set or install; tell the
 user and stop.
 
+If the Meditation Studio tools (`process_recording`, `voice_script`, `edit_audio`, `build_course`,
+`job_status`) are not available, the MCP server is not installed. Tell the user to install the
+plugin, or to add the server as the README at https://github.com/prokizzle/meditation-studio
+describes, and stop.
+
 ## Steps
 
 1. Ask for the audio file path and an output folder (suggest `output/<content-name>/`). Ask who the
