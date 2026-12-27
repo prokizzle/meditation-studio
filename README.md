@@ -15,8 +15,31 @@ As a Claude Code plugin:
 /plugin install meditation-studio@meditation-studio
 ```
 
-For other agents, copy the `skills/` folder into the place your agent reads skills from, and run
-the MCP server yourself (`uv run --project <repo> meditation-studio-mcp`, stdio).
+With the [skills CLI](https://skills.sh), for Claude Code, Codex, Cursor and other agents:
+
+```bash
+npx skills add prokizzle/meditation-studio                              # pick skills and agents
+npx skills add prokizzle/meditation-studio --skill meditation-journey   # one skill
+npx skills add prokizzle/meditation-studio --all -g                     # every skill, every project
+npx skills add prokizzle/meditation-studio --list                       # see what is available
+```
+
+The skills CLI installs only the skills. They call the Meditation Studio MCP server, so add it to
+your agent as a stdio server (the Claude Code plugin does this for you):
+
+```json
+{
+  "mcpServers": {
+    "meditation-studio": {
+      "command": "uvx",
+      "args": ["--from", "git+https://github.com/prokizzle/meditation-studio", "meditation-studio-mcp"]
+    }
+  }
+}
+```
+
+In Claude Code without the plugin:
+`claude mcp add meditation-studio -- uvx --from git+https://github.com/prokizzle/meditation-studio meditation-studio-mcp`.
 
 ## Setup
 

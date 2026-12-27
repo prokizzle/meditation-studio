@@ -8,6 +8,11 @@ description: Use when the user wants a meditation script written for a listener 
 Write the words, then synthesize them. The `voice_script` tool needs `ELEVENLABS_API_KEY` in the
 environment and ffmpeg on the PATH.
 
+If the Meditation Studio tools (`process_recording`, `voice_script`, `edit_audio`, `build_course`,
+`job_status`) are not available, the MCP server is not installed. Tell the user to install the
+plugin, or to add the server as the README at https://github.com/prokizzle/meditation-studio
+describes, and stop.
+
 ## Steps
 
 1. Ask who the listener is, what the meditation should do for them, and the length in minutes. Ask

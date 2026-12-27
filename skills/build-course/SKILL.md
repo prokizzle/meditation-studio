@@ -8,6 +8,11 @@ description: Use when the user has one or more meditation manifests and wants th
 Combine meditations into one course and publish it to a catalog folder. The catalog is plain files:
 `catalog.json` plus audio and covers named by content hash.
 
+If the Meditation Studio tools (`process_recording`, `voice_script`, `edit_audio`, `build_course`,
+`job_status`) are not available, the MCP server is not installed. Tell the user to install the
+plugin, or to add the server as the README at https://github.com/prokizzle/meditation-studio
+describes, and stop.
+
 ## Ask first
 
 Ask, one question at a time, and wait for each answer:
