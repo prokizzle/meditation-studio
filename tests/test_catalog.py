@@ -1,0 +1,275 @@
+"""Offline checks for catalog.py: a catalog as a plain folder of files."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+import zlib
+
+from meditation_studio import catalog as sc
+from meditation_studio import manifest as manifest_format
+
+
+def png(width=1024, height=1024, shade=0x80):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes([shade]) * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def section(sid, audio, **extra):
+    return {"id": sid, "function": extra.pop("function", "body"), "audio": audio,
+            "transcript": "Notice the breath.", **extra}
+
+
+def bundle(course="demo-course-a", day="demo-day-1", talk=True):
+    sections = [section(f"{day}-intro", "intro.mp3", function="intro"),
+                section(f"{day}-close", "close.mp3", function="closing", groundingEnd=True)]
+    manifest = {
+        "course": {"id": course, "title": "Course A", "description": "Two days.", "cover": "course.png"},
+        "author": "Test Teacher",
+        "meditations": [{"id": day, "metadata": {"suggestedTitle": "Day 1", "themes": ["awareness"]},
+                         "sections": sections}],
+        "sessions": [{"id": f"{course}-s1", "order": 1, "title": "Session 1", "meditationId": day,
+                      "notice": "Sit somewhere quiet.", "cover": "session.png"}],
+    }
+    if talk:
+        manifest["sessions"][0]["talk"] = {"id": f"{day}-talk", "title": "Talk 1", "audio": "talk.mp3"}
+    return manifest
+
+
+def write_bundle(directory, manifest, audio=("intro.mp3", "close.mp3", "talk.mp3")):
+    for name in audio:
+        (directory / name).write_bytes(f"mp3:{name}".encode())
+    (directory / "course.png").write_bytes(png(shade=0x10))
+    (directory / "session.png").write_bytes(png(shade=0x20))
+    path = directory / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def listed(site):
+    return sorted(str(p.relative_to(site)) for p in site.rglob("*") if p.is_file())
+
+
+class StaticCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.site = root / "site"
+        self.settings = sc.CatalogSettings(self.site, "demo-", "https://host.example")
+        self.bundle_dir = root / "bundle"
+        self.bundle_dir.mkdir()
+        self.duration = patch.object(manifest_format, "duration", return_value=30)
+        self.duration.start()
+
+    def tearDown(self):
+        self.duration.stop()
+        self.tmp.cleanup()
+
+    def publish(self, manifest, **kwargs):
+        path = write_bundle(self.bundle_dir, manifest)
+        return sc.publish_manifest(self.settings, path, reviewed_by="Nick", write=True, **kwargs)["catalog"]
+
+    def test_publish_writes_published_rows_with_relative_hash_paths_and_copies_assets(self):
+        doc = self.publish(bundle())
+        on_disk = json.loads((self.site / "catalog.json").read_text())
+        self.assertEqual(doc, on_disk)
+        self.assertEqual(doc["schema"], 1)
+        self.assertEqual([m["id"] for m in doc["meditations"]], ["demo-day-1"])
+        intro = next(c for c in doc["chunks"] if c["id"] == "demo-day-1-intro")
+        self.assertEqual(intro["audio_url"], f"audio/{sha(b'mp3:intro.mp3')}.mp3")
+        self.assertEqual(sorted(intro), ["audio_url", "duration", "function", "id", "meditation_id", "order_index"])
+        self.assertEqual(doc["courses"][0]["cover_asset"], f"covers/{sha(png(shade=0x10))}.png")
+        self.assertEqual(doc["course_sessions"][0]["talk_id"], "demo-day-1-talk")
+        self.assertEqual(doc["talks"][0]["duration"], 30)
+        for table in ("meditations", "courses", "talks", "course_sessions"):
+            for row in doc[table]:
+                self.assertFalse({"status", "reviewed_by", "tenant", "source", "text"} & set(row), row)
+        self.assertEqual(listed(self.site), sorted([
+            "catalog.json", "retained.json",
+            f"audio/{sha(b'mp3:intro.mp3')}.mp3", f"audio/{sha(b'mp3:close.mp3')}.mp3",
+            f"audio/{sha(b'mp3:talk.mp3')}.mp3",
+            f"covers/{sha(png(shade=0x10))}.png", f"covers/{sha(png(shade=0x20))}.png",
+        ]))
+        self.assertTrue(doc["courses"][0]["published_at"])
+
+    def test_dry_run_writes_nothing(self):
+        path = write_bundle(self.bundle_dir, bundle())
+        doc = sc.publish_manifest(self.settings, path, reviewed_by="Nick", write=False)["catalog"]
+        self.assertEqual(len(doc["chunks"]), 2)
+        self.assertFalse(self.site.exists())
+
+    def test_republish_replaces_sections_keeps_cover_and_removes_orphan_files(self):
+        first = self.publish(bundle())
+        published_at = first["courses"][0]["published_at"]
+        manifest = bundle(talk=False)
+        manifest["meditations"][0]["sections"] = [section("demo-day-1-close", "close.mp3", function="closing", groundingEnd=True)]
+        del manifest["course"]["cover"]
+        path = write_bundle(self.bundle_dir, manifest)
+        (self.bundle_dir / "close.mp3").write_bytes(b"mp3:close-v2")
+        doc = sc.publish_manifest(self.settings, path, reviewed_by="Nick", write=True)["catalog"]
+        self.assertEqual([c["id"] for c in doc["chunks"]], ["demo-day-1-close"])
+        self.assertEqual(doc["talks"], [])
+        self.assertIsNone(doc["course_sessions"][0]["talk_id"])
+        self.assertEqual(doc["courses"][0]["cover_asset"], f"covers/{sha(png(shade=0x10))}.png")
+        self.assertEqual(doc["courses"][0]["published_at"], published_at)
+        kept = sorted([
+            "catalog.json", "retained.json", f"audio/{sha(b'mp3:close-v2')}.mp3",
+            f"covers/{sha(png(shade=0x10))}.png", f"covers/{sha(png(shade=0x20))}.png",
+        ])
+        # A phone that read the previous catalog this run still plays: its files go on the next write.
+        superseded = [f"audio/{sha(b'mp3:intro.mp3')}.mp3", f"audio/{sha(b'mp3:close.mp3')}.mp3",
+                      f"audio/{sha(b'mp3:talk.mp3')}.mp3"]
+        self.assertEqual(listed(self.site), sorted(kept + superseded))
+        # The grace list is committed with the catalog, so a clean checkout's sync restores those files.
+        self.assertEqual(json.loads((self.site / "retained.json").read_text()), sorted(superseded))
+        sc.publish_manifest(self.settings, path, reviewed_by="Nick", write=True)
+        self.assertEqual(listed(self.site), kept)
+        self.assertEqual(json.loads((self.site / "retained.json").read_text()), [])
+
+    def test_unpublish_course_removes_its_closure_but_keeps_shared_rows(self):
+        self.publish(bundle())
+        other = bundle(course="demo-course-b", day="demo-day-2", talk=False)
+        other["meditations"][0]["sections"] = [section("demo-day-2-close", "intro.mp3", function="closing", groundingEnd=True)]
+        self.publish(other)
+        doc = sc.unpublish(self.settings, ["demo-course-a"], write=True)["catalog"]
+        self.assertEqual([c["id"] for c in doc["courses"]], ["demo-course-b"])
+        self.assertEqual([m["id"] for m in doc["meditations"]], ["demo-day-2"])
+        self.assertEqual(doc["talks"], [])
+        self.assertEqual([s["id"] for s in doc["course_sessions"]], ["demo-course-b-s1"])
+        # Day 2 reuses intro.mp3's bytes, so that file stays; day 1's other audio goes on the next write.
+        self.assertIn(f"audio/{sha(b'mp3:talk.mp3')}.mp3", listed(self.site))
+        self.publish(other)
+        self.assertIn(f"audio/{sha(b'mp3:intro.mp3')}.mp3", listed(self.site))
+        self.assertNotIn(f"audio/{sha(b'mp3:talk.mp3')}.mp3", listed(self.site))
+        with self.assertRaisesRegex(ValueError, "demo-nope"):
+            sc.unpublish(self.settings, ["demo-nope"], write=False)
+        with self.assertRaisesRegex(ValueError, "session"):
+            sc.unpublish(self.settings, ["demo-course-b-s1"], write=False)
+
+    def test_unpublish_refuses_a_meditation_or_talk_a_surviving_course_holds(self):
+        self.publish(bundle())
+        with self.assertRaisesRegex(ValueError, "demo-day-1 .*demo-course-a"):
+            sc.unpublish(self.settings, ["demo-day-1"], write=False)
+        with self.assertRaisesRegex(ValueError, "demo-day-1-talk .*demo-course-a"):
+            sc.unpublish(self.settings, ["demo-day-1-talk"], write=False)
+        # Named together with the course that holds them, they go with it.
+        doc = sc.unpublish(self.settings, ["demo-course-a", "demo-day-1", "demo-day-1-talk"], write=False)["catalog"]
+        self.assertEqual(doc["meditations"], [])
+        self.assertEqual(doc["talks"], [])
+        # A chunk is never unpublished on its own: the meditation would be left without its audio.
+        with self.assertRaisesRegex(ValueError, "demo-day-1-intro is a chunk"):
+            sc.unpublish(self.settings, ["demo-day-1-intro"], write=False)
+
+    def test_unpublish_refuses_an_id_two_tables_share(self):
+        self.publish(bundle())
+        other = bundle(course="demo-day-1", day="demo-day-9", talk=False)  # a course named like day 1's meditation
+        other["meditations"][0]["sections"] = [section("demo-day-9-close", "close.mp3", function="closing", groundingEnd=True)]
+        self.publish(other)
+        with self.assertRaisesRegex(ValueError, "demo-day-1 is in both meditations and courses"):
+            sc.unpublish(self.settings, ["demo-day-1"], write=False)
+
+    def test_write_catalog_checks_for_missing_files_before_it_changes_anything(self):
+        doc = self.publish(bundle())
+        before = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*") if p.is_file()}
+        gone = next(k for k in before if k.startswith("audio/"))
+        (self.site / gone).unlink()
+        changed = json.loads(json.dumps(doc))
+        changed["courses"][0]["title"] = "Renamed"
+        with self.assertRaisesRegex(ValueError, gone):
+            sc.write_catalog(self.settings, changed, {})
+        self.assertEqual(json.loads((self.site / "catalog.json").read_text()), doc)
+        self.assertEqual(len(listed(self.site)), len(before) - 1)
+        # A file arriving in this same write counts as present.
+        sc.write_catalog(self.settings, changed, {gone: before[gone]})
+        self.assertEqual(json.loads((self.site / "catalog.json").read_text())["courses"][0]["title"], "Renamed")
+
+
+    def test_validate_catalog_names_dangling_references_and_bad_paths(self):
+        doc = self.publish(bundle())
+        self.assertEqual(sc.validate_catalog(doc, self.settings), [])
+        broken = json.loads(json.dumps(doc))
+        broken["course_sessions"][0]["meditation_id"] = "demo-missing"
+        broken["chunks"][0]["audio_url"] = "https://elsewhere.example/a.mp3"
+        problems = sc.validate_catalog(broken, self.settings)
+        self.assertTrue(any("demo-missing" in p for p in problems), problems)
+        self.assertTrue(any("audio_url" in p for p in problems), problems)
+        self.assertEqual(sc.validate_catalog({**doc, "schema": 2}, self.settings), ["schema must be 1"])
+
+
+    def test_check_verifies_live_catalog_and_every_asset(self):
+        doc = self.publish(bundle())
+        files = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*") if p.is_file()}
+
+        def fetch(url):
+            path = url.removeprefix("https://host.example/")
+            if path not in files:
+                raise sc.FetchError(url, 404)
+            return files[path]
+
+        with patch.object(sc, "fetch_bytes", side_effect=fetch):
+            self.assertEqual(sc.check(self.settings), [])
+            missing = json.loads(files["catalog.json"])
+            missing["chunks"][0]["audio_url"] = "audio/" + "0" * 64 + ".mp3"
+            files["catalog.json"] = json.dumps(missing).encode()
+            problems = sc.check(self.settings)
+        self.assertTrue(any("404" in p for p in problems), problems)
+        files = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*") if p.is_file()}
+        bad = next(k for k in files if k.startswith("audio/"))
+        files[bad] = b"not the bytes"
+        with patch.object(sc, "fetch_bytes", side_effect=fetch):
+            problems = sc.check(self.settings)
+        self.assertTrue(any("sha256" in p for p in problems), problems)
+
+
+    def test_sync_downloads_only_missing_referenced_assets(self):
+        self.publish(bundle())
+        files = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*") if p.is_file()}
+        gone = next(k for k in files if k.startswith("audio/"))
+        (self.site / gone).unlink()
+        fetched = []
+
+        def fetch(url):
+            fetched.append(url)
+            return files[url.removeprefix("https://host.example/")]
+
+        with patch.object(sc, "fetch_bytes", side_effect=fetch):
+            downloaded = sc.sync_assets(self.settings)
+        self.assertEqual(downloaded, [gone])
+        self.assertEqual(fetched, [f"https://host.example/{gone}"])
+        self.assertEqual((self.site / gone).read_bytes(), files[gone])
+
+    def test_sync_restores_retained_files_and_forgets_one_the_site_no_longer_has(self):
+        self.publish(bundle())
+        live = {str(p.relative_to(self.site)): p.read_bytes() for p in self.site.rglob("*") if p.is_file()}
+        manifest = bundle(talk=False)
+        manifest["meditations"][0]["sections"] = [section("demo-day-1-close", "close.mp3", function="closing", groundingEnd=True)]
+        self.publish(manifest)
+        retained = json.loads((self.site / "retained.json").read_text())
+        self.assertEqual(len(retained), 2)
+        for relative in retained:  # a clean checkout: the gitignored grace files are not there
+            (self.site / relative).unlink()
+        never_live = retained[0]
+        del live[never_live]
+
+        def fetch(url):
+            path = url.removeprefix("https://host.example/")
+            if path not in live:
+                raise sc.FetchError(url, 404)
+            return live[path]
+
+        with patch.object(sc, "fetch_bytes", side_effect=fetch):
+            downloaded = sc.sync_assets(self.settings)
+        self.assertEqual(downloaded, [retained[1]])
+        self.assertTrue((self.site / retained[1]).exists())
+        self.assertEqual(json.loads((self.site / "retained.json").read_text()), [retained[1]])
+
+
