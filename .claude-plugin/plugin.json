@@ -1,0 +1,14 @@
+{
+  "name": "meditation-studio",
+  "version": "0.1.0",
+  "description": "Turn a recording or script into a meditation course in a plain catalog folder: a local MCP server and guided skills.",
+  "author": {"name": "Nick Prokesch", "email": "nick@prokes.ch"},
+  "license": "AGPL-3.0-only",
+  "keywords": ["meditation", "audio", "mcp", "course"],
+  "mcpServers": {
+    "meditation-studio": {
+      "command": "uv",
+      "args": ["run", "--project", "${CLAUDE_PLUGIN_ROOT}", "meditation-studio-mcp"]
+    }
+  }
+}

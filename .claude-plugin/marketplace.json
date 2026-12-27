@@ -1,0 +1,11 @@
+{
+  "name": "meditation-studio",
+  "owner": {"name": "Nick Prokesch", "email": "nick@prokes.ch"},
+  "plugins": [
+    {
+      "name": "meditation-studio",
+      "source": "./",
+      "description": "Turn a recording or script into a meditation course in a plain catalog folder."
+    }
+  ]
+}
