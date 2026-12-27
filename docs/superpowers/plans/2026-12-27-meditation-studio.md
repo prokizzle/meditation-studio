@@ -14,7 +14,7 @@
 
 - License AGPL-3.0, copyright Nick Prokesch; the LICENSE text is the one in `prokizzle/goodparts` (sha256 starts `0d96a4ff68ad`).
 - Commits under `Nick Prokesch <nick@prokes.ch>`. The local hook blocks commits on `main`: work on branch `build`, fast-forward `main` at the end. Never use `ALLOW_MAIN_COMMIT`.
-- No Example Teacher material and no `example`/`Example` names anywhere in the tree (history from `becomingone` is already clean of transcripts and defaults). Every author and voice is named by the operator.
+- No material from the previous catalog's author and no old catalog names anywhere in the tree (history from `becomingone` is already clean of transcripts and defaults). Every author and voice is named by the operator.
 - No secrets in the repo. `ELEVENLABS_API_KEY` comes from the environment.
 - Nothing writes the catalog without an explicit `write=True` / `--write`; default is a dry run.
 - Skills and docs never name third-party MCP servers.
@@ -111,16 +111,16 @@ def test_transcribe_returns_ms_segments(tmp_path): ...  # fake returns words in 
 
 - [ ] **Step 1: Failing tests**
 ```python
-def test_no_example_names_in_package():
+def test_no_old_catalog_names_in_package():
     src = "".join(p.read_text() for p in Path("src").rglob("*.py"))
-    assert "example" not in src.lower()
+    assert FORBIDDEN not in src.lower()  # the old catalog name, built from parts
 
 def test_id_prefix_is_enforced(tmp_path):  # manifest id "other-x" with id_prefix "demo-" → ValueError naming the id
 def test_publish_is_idempotent(tmp_path):  # write twice; second report has no added/changed/removed and catalog.json bytes equal
 def test_dry_run_writes_nothing(tmp_path): # write=False leaves catalog_dir empty
 ```
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3:** Split and rename: replace `CATALOG = "example"`, `EXAMPLE_BUCKET`, `DEFAULT_SITE_DIR`, `DEFAULT_BASE_URL`, `tenant_of` and `storage://example-content` with `CatalogSettings` fields; the CLI (`python -m meditation_studio.catalog publish|unpublish|check`) takes `--catalog-dir`, `--id-prefix`, `--base-url`, `--write`. Port the existing catalog and manifest tests to the new names; drop tests of deleted code.
+- [ ] **Step 3:** Split and rename: replace the hard-coded `CATALOG` name, the bucket constant, `DEFAULT_SITE_DIR`, `DEFAULT_BASE_URL`, `tenant_of` and the old `storage://` content URL with `CatalogSettings` fields; the CLI (`python -m meditation_studio.catalog publish|unpublish|check`) takes `--catalog-dir`, `--id-prefix`, `--base-url`, `--write`. Port the existing catalog and manifest tests to the new names; drop tests of deleted code.
 - [ ] **Step 4:** Write `docs/FORMATS.md`: the manifest fields (from the README section "Manifest and publishing", prefix generalized) and `catalog.json` schema 1, marked frozen. Tests pass.
 - [ ] **Step 5:** Commit: `feat!: generic manifest and catalog formats, frozen at schema 1`.
 
@@ -198,7 +198,7 @@ def test_edit_audio_rejects_out_of_range(tmp_path)    # needs ffmpeg; skip if ab
 - `plugin.json`: name `meditation-studio`, version `0.1.0`, license `AGPL-3.0-only`, `mcpServers.meditation-studio = {"command": "uv", "args": ["run", "--project", "${CLAUDE_PLUGIN_ROOT}", "meditation-studio-mcp"]}`.
 - `marketplace.json`: marketplace `meditation-studio` listing the one plugin with `source: "./"`.
 
-- [ ] **Step 1: Failing tests** — `scripts/check-skills.py` (run by `test_skills.py`) fails when: a SKILL.md lacks `name`/`description` frontmatter or `name` ≠ folder; any file in `skills/` mentions `example`, `Teacher`, or a third-party MCP server name from the list in `claude-code-plugins/scripts/check-skills.mjs`; a skill names a tool the server doesn't define.
+- [ ] **Step 1: Failing tests** — `scripts/check-skills.py` (run by `test_skills.py`) fails when: a SKILL.md lacks `name`/`description` frontmatter or `name` ≠ folder; any file in `skills/` mentions the old catalog name, its author's first name, or a third-party MCP server name from the list in `claude-code-plugins/scripts/check-skills.mjs`; a skill names a tool the server doesn't define.
 - [ ] **Step 2:** Run → FAIL (no skills).
 - [ ] **Step 3:** Write the skills:
   - `process-recording`: start `process_recording`, poll `job_status`, present draft sections for review, then `edit_audio`; writes a manifest per `docs/FORMATS.md`.
@@ -216,10 +216,10 @@ def test_edit_audio_rejects_out_of_range(tmp_path)    # needs ffmpeg; skip if ab
 - [ ] **Step 1:** `ci.yml`: ubuntu-latest, `astral-sh/setup-uv` pinned by SHA, `apt-get install ffmpeg`, `uv sync --locked`, `uv run pytest -q`, `uv run python scripts/check-skills.py`, `actionlint`. No secrets; ElevenLabs tests use fakes.
 - [ ] **Step 2:** README: what it is (one paragraph), install (plugin, or skills folder for other agents), setup (uv, ffmpeg, `ELEVENLABS_API_KEY`), the five tools, the journey, formats link, license, credit line for wondelai/skills journeys.
 - [ ] **Step 3:** Run CI locally: `uv sync --locked && uv run pytest -q && actionlint`. Expected: all pass.
-- [ ] **Step 4:** Scan: `gitleaks git . --redact` → no findings; `git grep -il example` → nothing. (Older commits from `becomingone` still mention the SAT catalog; that history is already public there.)
+- [ ] **Step 4:** Scan: `gitleaks git . --redact` → no findings; a case-insensitive `git grep` for the old catalog name → nothing. (Older commits from `becomingone` still mention the SAT catalog; that history is already public there.)
 - [ ] **Step 5:** Commit `docs: README and CI`; `git switch main && git merge --ff-only build`.
 
 ### Task 10: Hand-off (needs Nick's yes)
 
-- [ ] **Step 1:** In `becomingone` (`~/repos/...` clone of the public repo), on a branch: delete `tools/meditation-pipeline/` and `.github/workflows/meditation-pipeline-tests.yml`, add a README line pointing to `prokizzle/meditation-studio`; run its tests. Bump `example-awareness`'s `vendor/becomingone` pin only if its tests still pass.
+- [ ] **Step 1:** In `becomingone` (`~/repos/...` clone of the public repo), on a branch: delete `tools/meditation-pipeline/` and `.github/workflows/meditation-pipeline-tests.yml`, add a README line pointing to `prokizzle/meditation-studio`; run its tests. Bump the old catalog app's `vendor/becomingone` pin only if its tests still pass.
 - [ ] **Step 2:** Ask Nick before: creating public `prokizzle/meditation-studio` and pushing `main`; opening the `becomingone` PR; archiving `prokizzle/awareness-studio`.

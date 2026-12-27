@@ -55,13 +55,13 @@ concrete question gets a direct answer instead of the journey.
 ## Non-goals
 
 - No GUI. Meditation Studio stays private and is archived.
-- No Supabase publisher in v1. `publish.py` is built on the Example Awareness Training tables
-  (`example_` tables and ids); it stays where it is until a generic schema exists.
+- No Supabase publisher in v1. `publish.py` is built on the previous catalog's tables
+  (tables and ids named after the old catalog); it stays where it is until a generic schema exists.
 - No local speech-to-text or text-to-speech engine in v1; ElevenLabs is the only provider.
 
 ## Anti-goals
 
-- No Example Teacher material: no transcripts, style guide, voice, catalog, course names or defaults.
+- No material from the previous catalog's author: no transcripts, style guide, voice, catalog, course names or defaults.
   Every author and voice is named by the operator.
 - No secrets in the repository. API keys come from the environment (`ELEVENLABS_API_KEY`).
 - Nothing that publishes to a live service without an explicit flag; catalog writes are dry runs
@@ -108,7 +108,7 @@ client.
   on them.
 - **Provider seam:** ElevenLabs sits behind two functions, transcribe and synthesize, so a local
   engine can be added later without touching the tools. Every ElevenLabs call has a timeout.
-- **Catalog:** the static catalog writer loses its Example names (`example-` ids, the `example-content`
+- **Catalog:** the static catalog writer loses the old catalog name (its id prefix, its content
   site and bucket, the default site directory). The id prefix and catalog folder live in one setting
   that the operator passes, instead of being spread through the code.
 

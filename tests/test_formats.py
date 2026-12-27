@@ -3,6 +3,7 @@ import copy
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import unittest
 import zlib
@@ -478,8 +479,7 @@ def scanned_text(*roots, suffixes=(".py", ".md", ".json", ".sh", ".toml", ".yml"
     for root in roots:
         for path in sorted((REPO / root).rglob("*")):
             relative = path.relative_to(REPO).as_posix()
-            if (path.is_file() and path.suffix in suffixes and "__pycache__" not in relative
-                    and not relative.startswith("docs/superpowers/")):
+            if path.is_file() and path.suffix in suffixes and "__pycache__" not in relative:
                 text += path.read_text()
     return text
 
@@ -487,6 +487,15 @@ def scanned_text(*roots, suffixes=(".py", ".md", ".json", ".sh", ".toml", ".yml"
 def test_no_forbidden_names():
     for root in ("src", "docs", "tests"):
         assert FORBIDDEN not in scanned_text(root).lower(), root
+
+
+def test_no_forbidden_names_in_tracked_files():
+    """The whole tracked tree, the plan and spec under docs/superpowers included."""
+    files = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True,
+                           ).stdout.decode().split("\0")
+    hits = [name for name in files if name and (REPO / name).is_file()
+            and FORBIDDEN in (REPO / name).read_bytes().decode("utf-8", "replace").lower()]
+    assert hits == []
 
 
 def test_id_prefix_is_enforced(tmp_path, fixed_duration):
