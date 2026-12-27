@@ -3,7 +3,7 @@
 The unit tests fake `torch`, `silero_vad` and the ffmpeg subprocess: no network, no model.
 `VadEndToEndTest` runs the real ffmpeg decode and the real Silero model on a small WAV
 generated into a temporary directory; it is skipped only when ffmpeg or torch (with the
-PyPI `silero-vad` package from the requirements.txt lock) is not installed.
+PyPI `silero-vad` package from the uv.lock) is not installed.
 """
 import importlib.util
 import json
@@ -19,30 +19,35 @@ import wave
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
-VAD_PATH = os.path.join(TOOL_DIR, "vad.py")
-REQUIREMENTS_IN_PATH = os.path.join(TOOL_DIR, "requirements.in")
-REQUIREMENTS_LOCK_PATH = os.path.join(TOOL_DIR, "requirements.txt")
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VAD_PATH = os.path.join(REPO_DIR, "src", "meditation_studio", "vad.py")
+PYPROJECT_PATH = os.path.join(REPO_DIR, "pyproject.toml")
+LOCK_PATH = os.path.join(REPO_DIR, "uv.lock")
+
+
+def _load_toml(path):
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
+    with open(path, "rb") as f:
+        return tomllib.load(f)
 
 
 def _direct_requirements():
-    """requirements.in's requirement lines, comments and blanks dropped."""
-    with open(REQUIREMENTS_IN_PATH, encoding="utf-8") as f:
-        lines = [ln.split("#", 1)[0].strip() for ln in f]
-    return [ln for ln in lines if ln]
+    """pyproject.toml's runtime dependencies (TOML drops the comments)."""
+    return _load_toml(PYPROJECT_PATH)["project"]["dependencies"]
 
 
 def _locked_requirements():
-    """requirements.txt's entries as (pin, hashes): continuation lines joined, comments dropped."""
-    with open(REQUIREMENTS_LOCK_PATH, encoding="utf-8") as f:
-        text = f.read().replace("\\\n", " ")
+    """uv.lock's packages as (name==version, hashes): every sdist and wheel hash of the package."""
     entries = []
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].strip()
-        if not line:
+    for package in _load_toml(LOCK_PATH)["package"]:
+        if set(package.get("source", {})) & {"editable", "virtual"}:  # the project itself
             continue
-        parts = line.split()
-        entries.append((parts[0].rstrip(";"), [p for p in parts if p.startswith("--hash=sha256:")]))
+        files = ([package["sdist"]] if "sdist" in package else []) + package.get("wheels", [])
+        hashes = [f["hash"] for f in files if f.get("hash", "").startswith("sha256:")]
+        entries.append((f"{package['name']}=={package['version']}", hashes))
     return entries
 
 
@@ -75,8 +80,8 @@ class VadUnitTest(unittest.TestCase):
         )
         printed = []
         with patch.dict(sys.modules, {"torch": fake_torch, "silero_vad": fake_silero}):
-            sys.modules.pop("vad", None)
-            import vad
+            sys.modules.pop("meditation_studio.vad", None)
+            vad = importlib.import_module("meditation_studio.vad")
 
             with patch.object(sys, "argv", argv or ["vad.py", "audio.wav"]), \
                  patch.object(vad.subprocess, "run", run), \
@@ -207,14 +212,14 @@ class VadUnitTest(unittest.TestCase):
             match = re.search(pattern, source, re.MULTILINE)
             self.assertIsNone(match, f"vad.py must not contain {pattern!r}")
 
-    def test_requirements_cap_torch_below_an_unverified_major_line(self):
+    def test_dependencies_cap_torch_below_an_unverified_major_line(self):
         torch_lines = [ln for ln in _direct_requirements() if re.match(r"torch\b(?!audio)", ln)]
         self.assertEqual(len(torch_lines), 1, torch_lines)
         self.assertIn("<", torch_lines[0], "torch needs an upper bound: silero-vad loads via torch.jit")
         # GOO-805: 2.13 is the first torch without PYSEC-2025-194 (CVE-2025-3000).
         self.assertIn(">=2.13", torch_lines[0])
 
-    def test_requirements_pin_silero_vad_from_pypi_without_extras(self):
+    def test_dependencies_pin_silero_vad_from_pypi_without_extras(self):
         requirements = _direct_requirements()
         self.assertIn("silero-vad==6.2.3", requirements)
         self.assertFalse(any(re.match(r"silero-vad\s*\[", r) for r in requirements))
@@ -232,7 +237,7 @@ class VadUnitTest(unittest.TestCase):
         locked = {pin.split("==")[0].lower() for pin, _ in _locked_requirements()}
         for requirement in _direct_requirements():
             name = re.match(r"[A-Za-z0-9._-]+", requirement).group(0).lower()
-            self.assertIn(name, locked, f"{name} is in requirements.in but not locked")
+            self.assertIn(name, locked, f"{name} is in pyproject.toml but not locked")
 
     def test_lock_resolves_torch_inside_the_verified_line_and_no_torchaudio(self):
         pins = dict(pin.split("==") for pin, _ in _locked_requirements())
@@ -248,7 +253,7 @@ def _has_real_vad_stack():
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
-@unittest.skipUnless(_has_real_vad_stack(), "torch/silero-vad not installed (tools/meditation-pipeline/.venv)")
+@unittest.skipUnless(_has_real_vad_stack(), "torch/silero-vad not installed (.venv)")
 class VadEndToEndTest(unittest.TestCase):
     """Real ffmpeg decode + real PyPI Silero model on audio generated into a temp dir."""
 

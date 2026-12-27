@@ -3,7 +3,7 @@
 
 Audio is decoded, downmixed to mono and resampled to 16 kHz by the system `ffmpeg`
 (a README prerequisite). The model comes from the `silero-vad` PyPI package, pinned in
-requirements.txt and installed without extras, so nothing is fetched or executed from
+pyproject.toml and locked in uv.lock, installed without extras, so nothing is fetched or executed from
 GitHub at run time and neither torchaudio nor TorchCodec is needed.
 """
 

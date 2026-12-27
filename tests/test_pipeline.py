@@ -14,10 +14,11 @@ import unittest
 import zlib
 from unittest.mock import Mock, patch
 
-import publish
-from transcribe import build_segments
+from meditation_studio import publish
+from meditation_studio.transcribe import build_segments
 
 HERE = Path(__file__).resolve().parent
+PACKAGE_DIR = HERE.parent / "src" / "meditation_studio"
 # The catalog tables are defined by a migration in the goodparts-backend repository (see static_catalog.BACKEND_DIR).
 CATALOG_SCHEMA = Path(os.environ.get("GOODPARTS_BACKEND_DIR") or HERE.parents[1] / "goodparts-backend") \
     / "supabase/migrations/20260913000002_example_awareness_catalog.sql"
@@ -55,8 +56,8 @@ class PipelineTest(unittest.TestCase):
             audio = Path(tmp) / "audio.mp3"
             audio.write_bytes(b"fake")
             with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-                sys.modules.pop("transcribe", None)
-                transcribe = importlib.import_module("transcribe")
+                sys.modules.pop("meditation_studio.transcribe", None)
+                transcribe = importlib.import_module("meditation_studio.transcribe")
                 with patch.dict(os.environ, {"ELEVENLABS_API_KEY": "fake"}), \
                      patch.object(sys, "argv", ["transcribe.py", str(audio)]), \
                      self.assertRaises(SystemExit) as ctx, \
@@ -67,8 +68,8 @@ class PipelineTest(unittest.TestCase):
     def test_tts_settings_reach_single_and_batch_and_failure_preserves_file(self):
         fake_sdk = SimpleNamespace(ElevenLabs=Mock(), VoiceSettings=lambda **kw: kw)
         with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-            sys.modules.pop("tts", None)
-            tts = importlib.import_module("tts")
+            sys.modules.pop("meditation_studio.tts", None)
+            tts = importlib.import_module("meditation_studio.tts")
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "001.mp3"
             sections = Path(tmp) / "sections.json"
@@ -94,8 +95,8 @@ class PipelineTest(unittest.TestCase):
         # mutually exclusive --text mode explicitly chosen on the CLI.
         fake_sdk = SimpleNamespace(ElevenLabs=Mock(), VoiceSettings=lambda **kw: kw)
         with patch.dict(sys.modules, {"elevenlabs": fake_sdk}):
-            sys.modules.pop("tts", None)
-            tts = importlib.import_module("tts")
+            sys.modules.pop("meditation_studio.tts", None)
+            tts = importlib.import_module("meditation_studio.tts")
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "001.mp3"
             with patch.object(sys, "argv", ["tts.py", "--voice", "Test Voice", "--text", "", "-o", str(output)]), \
@@ -163,7 +164,7 @@ class PipelineTest(unittest.TestCase):
 
             with patch.dict(os.environ, {"DATABASE_URL": "postgres://admin:secretpass@db.prod.io/live", "SUPABASE_SERVICE_ROLE_KEY": "key"}), \
                  patch.object(publish, "request", return_value=b'[{"id":"example-content","public":false}]'), \
-                 patch("publish.subprocess.run") as mock_run:
+                 patch("meditation_studio.publish.subprocess.run") as mock_run:
                 # First call (connection test) succeeds, second call (SQL) fails
                 mock_run.side_effect = [None, subprocess.CalledProcessError(1, "psql")]
                 with self.assertRaisesRegex(ValueError, "SQL publish failed"):
@@ -290,7 +291,7 @@ class PipelineTest(unittest.TestCase):
     def test_promote_cli_needs_a_reviewer_and_no_manifest(self):
         env = {k: v for k, v in os.environ.items() if k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")}
         def run(*args):
-            return subprocess.run([sys.executable, str(HERE / "publish.py"), *args], capture_output=True, text=True, env=env)
+            return subprocess.run([sys.executable, str(PACKAGE_DIR / "publish.py"), *args], capture_output=True, text=True, env=env)
         result = run("--promote", "example-test", "--url", "https://example.supabase.co")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--reviewed-by", result.stderr)
@@ -391,19 +392,19 @@ class PipelineTest(unittest.TestCase):
                 "sine=frequency=440:duration=3", str(audio)], check=True)
             segments = directory / "segments.json"
             segments.write_text('[{"startMs":0,"endMs":2000}]')
-            subprocess.run(["bash", str(HERE / "scripts/audio-split.sh"), str(audio), str(segments), tmp], check=True, capture_output=True)
-            subprocess.run(["bash", str(HERE / "scripts/audio-normalize.sh"), str(directory / "001.mp3"), str(directory / "normalized.mp3")], check=True, capture_output=True)
+            subprocess.run(["bash", str(PACKAGE_DIR / "scripts/audio-split.sh"), str(audio), str(segments), tmp], check=True, capture_output=True)
+            subprocess.run(["bash", str(PACKAGE_DIR / "scripts/audio-normalize.sh"), str(directory / "001.mp3"), str(directory / "normalized.mp3")], check=True, capture_output=True)
             self.assertEqual(publish.duration(directory / "normalized.mp3"), 2)
             manifest = directory / "manifest.json"
             manifest.write_text(json.dumps(bundle()))
-            result = subprocess.run([sys.executable, str(HERE / "publish.py"), str(manifest), "--url", "https://example.supabase.co"], check=True, capture_output=True, text=True, env={k:v for k,v in os.environ.items() if k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")})
+            result = subprocess.run([sys.executable, str(PACKAGE_DIR / "publish.py"), str(manifest), "--url", "https://example.supabase.co"], check=True, capture_output=True, text=True, env={k:v for k,v in os.environ.items() if k not in ("DATABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")})
             self.assertIn("Dry run only", result.stdout)
             segments.write_text('[{"startMs":"__import__(123)","endMs":2000}]')
-            result = subprocess.run(["bash", str(HERE / "scripts/audio-split.sh"), str(audio), str(segments), tmp], capture_output=True)
+            result = subprocess.run(["bash", str(PACKAGE_DIR / "scripts/audio-split.sh"), str(audio), str(segments), tmp], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             # The 3-second source cannot satisfy an endMs past its actual duration.
             segments.write_text('[{"startMs":0,"endMs":10000}]')
-            result = subprocess.run(["bash", str(HERE / "scripts/audio-split.sh"), str(audio), str(segments), tmp], capture_output=True)
+            result = subprocess.run(["bash", str(PACKAGE_DIR / "scripts/audio-split.sh"), str(audio), str(segments), tmp], capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b"durationMs", result.stderr)
 

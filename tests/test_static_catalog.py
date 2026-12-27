@@ -8,8 +8,8 @@ import unittest
 from unittest.mock import patch
 import zlib
 
-import publish
-import static_catalog as sc
+from meditation_studio import publish
+from meditation_studio import static_catalog as sc
 
 
 def png(width=1024, height=1024, shade=0x80):

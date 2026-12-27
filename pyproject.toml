@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meditation-studio"
+version = "0.1.0"
+description = "Claude Code plugin: a local MCP server and skills that turn a recording or script into a meditation course."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [{ name = "Nick Prokesch", email = "nick@prokes.ch" }]
+dependencies = [
+    # 2.13 is the first torch without PYSEC-2025-194 (CVE-2025-3000). Capped at the verified line:
+    # silero-vad 6.2.3 loads its model with torch.jit.load, which torch 2.14 already deprecates
+    # (FutureWarning). Raise the cap only after re-running tests/test_vad.py.
+    "torch>=2.13,<2.15",
+    # Silero VAD from PyPI, pinned and with NO extras: the `audio`/`all` extras pull
+    # torchaudio<2.10 + torchcodec, which vad.py does not need (ffmpeg decodes the audio).
+    "silero-vad==6.2.3",
+    "elevenlabs>=2",
+    "packaging>=21.0",
+    # Transitive (httpx, requests). 2026.10.18 drops the emSign roots whose intermediate CA keys were
+    # compromised (GHSA-6q48-6c7w-9gw2).
+    "certifi>=2026.10.18",
+    "mcp>=1.2",
+]
+
+[project.scripts]
+# meditation_studio.server arrives in a later task; the script is not runnable until then.
+meditation-studio-mcp = "meditation_studio.server:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "tomli>=2; python_version < '3.11'",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meditation_studio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
