@@ -2,24 +2,30 @@
 """Check the skills folder: frontmatter, forbidden names, and tool names the server defines.
 
 Run `python scripts/check-skills.py` from anywhere; exits 1 and prints one line per problem.
+
+Forbidden names are not stored in this repo. They come from the MEDITATION_STUDIO_FORBIDDEN
+environment variable or from a git-ignored `.forbidden-names` file at the repo root. Each entry
+is a case-insensitive regular expression; entries are separated by commas or new lines, and lines
+starting with `#` are comments. With neither source present, the forbidden-name check is skipped
+and a notice is printed. CI passes the list from a repository secret.
 """
 import ast
+import os
 import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# Plugin and server names a skill must not send anyone to. Copied from
-# claude-code-plugins/scripts/check-skills.mjs (REMOVED_NAMES) so this repo has no runtime
-# dependency on that one; update both together.
+# Public plugin and server names a skill must not send anyone to. Based on
+# claude-code-plugins/scripts/check-skills.mjs (REMOVED_NAMES); names that must not appear in a
+# public repo at all belong in the external forbidden-names list instead (see the module docstring).
 THIRD_PARTY_MCP_NAMES = (
     r"premium-(?:core|ios|android|web|mobile|ipad|macos|watch|tvos|nextjs|astro)",
     r"marketing-skills",
     r"rooks",
     r"font-tools",
     r"ios-to-android-port",
-    r"feeling-mindful",
     r"knowledge-graph",
     r"better-icons",
     r"vibe-check",
@@ -28,13 +34,45 @@ THIRD_PARTY_MCP_NAMES = (
     r"bedrock-image",
 )
 THIRD_PARTY_RE = re.compile(r"\b(?:" + "|".join(THIRD_PARTY_MCP_NAMES) + r")\b", re.IGNORECASE)
-# Split so this file does not hold the names itself.
-FORBIDDEN_RE = re.compile(r"sh" r"anks|\bch" r"ris\b", re.IGNORECASE)
+FORBIDDEN_ENV = "MEDITATION_STUDIO_FORBIDDEN"
+FORBIDDEN_FILE = ".forbidden-names"
 TOOL_REF_RES = (
     re.compile(r"`([A-Za-z_][\w]*)`\s+tool\b"),
     re.compile(r"\btool\s+`([A-Za-z_][\w]*)`"),
 )
 TEXT_SUFFIXES = {".md", ".json", ".py", ".sh", ".yml", ".yaml", ".toml", ".txt"}
+
+
+def parse_forbidden_names(text):
+    """Split a comma- or newline-separated list into entries, dropping blanks and `#` comments."""
+    entries = []
+    for line in text.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        entries.extend(part.strip() for part in line.split(",") if part.strip())
+    return tuple(entries)
+
+
+def load_forbidden_names(root=ROOT, environ=None):
+    """Forbidden-name patterns from the environment variable, else the git-ignored file, else none."""
+    environ = os.environ if environ is None else environ
+    from_env = environ.get(FORBIDDEN_ENV, "")
+    if from_env.strip():
+        return parse_forbidden_names(from_env)
+    path = Path(root) / FORBIDDEN_FILE
+    if path.is_file():
+        return parse_forbidden_names(path.read_text(encoding="utf-8"))
+    return ()
+
+
+def forbidden_regex(names):
+    """One case-insensitive regex for all patterns, or None when there are none."""
+    if not names:
+        return None
+    try:
+        return re.compile("|".join(f"(?:{name})" for name in names), re.IGNORECASE)
+    except re.error as err:
+        raise ValueError(f"invalid forbidden-name pattern: {err}") from None
 
 
 def server_tool_names(root=ROOT):
@@ -73,11 +111,11 @@ def _check_skill_md(path, folder):
     return problems
 
 
-def _check_text(path, rel):
+def _check_text(path, rel, forbidden_re):
     text = path.read_text(encoding="utf-8")
     problems = []
-    for match in FORBIDDEN_RE.finditer(text):
-        problems.append(f"{rel}: forbidden name '{match.group(0)}'")
+    if forbidden_re is not None:
+        problems.extend(f"{rel}: forbidden name '{m.group(0)}'" for m in forbidden_re.finditer(text))
     for match in THIRD_PARTY_RE.finditer(text):
         problems.append(f"{rel}: third-party MCP server name '{match.group(0)}'")
     return problems
@@ -93,11 +131,17 @@ def _check_tools(path, rel, tool_names):
     return problems
 
 
-def check_skills(root=ROOT, tool_names=None):
-    """Return one message per problem; an empty list means the skills are valid."""
+def check_skills(root=ROOT, tool_names=None, forbidden_names=None):
+    """Return one message per problem; an empty list means the skills are valid.
+
+    `forbidden_names` defaults to `load_forbidden_names(root)`; pass `()` to skip that check.
+    """
     root = Path(root)
     if tool_names is None:
         tool_names = server_tool_names(root)
+    if forbidden_names is None:
+        forbidden_names = load_forbidden_names(root)
+    forbidden_re = forbidden_regex(forbidden_names)
     skills = root / "skills"
     folders = sorted(p for p in skills.iterdir() if p.is_dir()) if skills.is_dir() else []
     if not folders:
@@ -111,13 +155,22 @@ def check_skills(root=ROOT, tool_names=None):
             problems.extend(_check_skill_md(skill_md, folder.name))
         for path in sorted(p for p in folder.rglob("*") if p.is_file() and p.suffix in TEXT_SUFFIXES):
             rel = path.relative_to(root).as_posix()
-            problems.extend(_check_text(path, rel))
+            problems.extend(_check_text(path, rel, forbidden_re))
             problems.extend(_check_tools(path, rel, tool_names))
     return problems
 
 
 def main():
-    problems = check_skills(ROOT)
+    try:
+        forbidden_names = load_forbidden_names(ROOT)
+        forbidden_regex(forbidden_names)
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        return 1
+    if not forbidden_names:
+        print(f"notice: forbidden-name check skipped; set {FORBIDDEN_ENV} or create {FORBIDDEN_FILE}",
+              file=sys.stderr)
+    problems = check_skills(ROOT, forbidden_names=forbidden_names)
     if problems:
         print(f"{len(problems)} problem(s):\n" + "\n".join(problems), file=sys.stderr)
         return 1

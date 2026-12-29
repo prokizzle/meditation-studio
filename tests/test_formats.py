@@ -1,5 +1,6 @@
 """The frozen manifest and catalog formats (docs/FORMATS.md): what prepare accepts and refuses."""
 import copy
+import importlib.util
 import json
 from pathlib import Path
 import struct
@@ -450,8 +451,19 @@ class SessionTest(unittest.TestCase):
 # --- the frozen formats, end to end ----------------------------------------------------------------
 
 REPO = Path(__file__).resolve().parent.parent
-# Built from parts so that this file does not contain the name it forbids.
-FORBIDDEN = "shan" + "ks"
+
+
+def _load_checker():
+    spec = importlib.util.spec_from_file_location("check_skills", REPO / "scripts" / "check-skills.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# The names live outside the repo: see scripts/check-skills.py.
+_checker = _load_checker()
+FORBIDDEN_RE = _checker.forbidden_regex(_checker.load_forbidden_names(REPO))
+needs_forbidden_names = pytest.mark.skipif(FORBIDDEN_RE is None, reason="no forbidden names configured")
 
 
 def write_demo(directory, prefix=PREFIX):
@@ -484,17 +496,19 @@ def scanned_text(*roots, suffixes=(".py", ".md", ".json", ".sh", ".toml", ".yml"
     return text
 
 
+@needs_forbidden_names
 def test_no_forbidden_names():
     for root in ("src", "docs", "tests"):
-        assert FORBIDDEN not in scanned_text(root).lower(), root
+        assert not FORBIDDEN_RE.search(scanned_text(root)), root
 
 
+@needs_forbidden_names
 def test_no_forbidden_names_in_tracked_files():
-    """The whole tracked tree, the plan and spec under docs/superpowers included."""
+    """The whole tracked tree."""
     files = subprocess.run(["git", "ls-files", "-z"], cwd=REPO, capture_output=True, check=True,
                            ).stdout.decode().split("\0")
     hits = [name for name in files if name and (REPO / name).is_file()
-            and FORBIDDEN in (REPO / name).read_bytes().decode("utf-8", "replace").lower()]
+            and FORBIDDEN_RE.search((REPO / name).read_bytes().decode("utf-8", "replace"))]
     assert hits == []
 
 

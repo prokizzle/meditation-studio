@@ -216,7 +216,7 @@ class VadUnitTest(unittest.TestCase):
         torch_lines = [ln for ln in _direct_requirements() if re.match(r"torch\b(?!audio)", ln)]
         self.assertEqual(len(torch_lines), 1, torch_lines)
         self.assertIn("<", torch_lines[0], "torch needs an upper bound: silero-vad loads via torch.jit")
-        # GOO-805: 2.13 is the first torch without PYSEC-2025-194 (CVE-2025-3000).
+        # 2.13 is the first torch without PYSEC-2025-194 (CVE-2025-3000).
         self.assertIn(">=2.13", torch_lines[0])
 
     def test_dependencies_pin_silero_vad_from_pypi_without_extras(self):
@@ -226,7 +226,7 @@ class VadUnitTest(unittest.TestCase):
         self.assertFalse(any(r.startswith("torchaudio") for r in requirements))
 
     def test_lock_pins_every_package_exactly_with_hashes(self):
-        # GOO-805: `pip install --require-hashes` refuses a lock entry without one.
+        # `pip install --require-hashes` refuses a lock entry without one.
         entries = _locked_requirements()
         self.assertGreater(len(entries), 0)
         for pin, hashes in entries:
