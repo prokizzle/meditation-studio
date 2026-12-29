@@ -86,6 +86,10 @@ uv run python scripts/check-skills.py
 
 Tests use fakes and never call the network.
 
+The skills check and two tests also scan for names that must not appear in this repo. The list is
+not committed: set `MEDITATION_STUDIO_FORBIDDEN` (comma-separated, case-insensitive regexes) or put
+one entry per line in a git-ignored `.forbidden-names` file. Without either, those checks are skipped.
+
 ## License
 
 AGPL-3.0-only. Copyright Nick Prokesch. See [LICENSE](LICENSE).

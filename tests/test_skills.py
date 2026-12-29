@@ -56,19 +56,75 @@ def test_name_must_match_folder(tmp_path):
     assert any("does not match folder" in p for p in problems)
 
 
-# Built from parts so this file does not itself hold the forbidden names the tree scan looks for.
-FORBIDDEN_WORDS = ["Sh" + "anks", "sh" + "anks", "Ch" + "ris"]
+# Stand-in names: the real list lives outside the repo (see scripts/check-skills.py).
+SAMPLE_FORBIDDEN = ("zorblax", r"\bquimby\b")
 
 
-@pytest.mark.parametrize("word", FORBIDDEN_WORDS)
+def _forbidden_problems(tmp_path):
+    return checker.check_skills(tmp_path, tool_names={"job_status"}, forbidden_names=SAMPLE_FORBIDDEN)
+
+
+@pytest.mark.parametrize("word", ["Zorblax", "zorblax-app", "QUIMBY"])
 def test_forbidden_names_fail(tmp_path, word):
-    problems = _problems(_tree(tmp_path, GOOD + f"Written for {word}.\n"))
+    problems = _forbidden_problems(_tree(tmp_path, GOOD + f"Written for {word}.\n"))
     assert any("forbidden name" in p for p in problems)
 
 
+def test_forbidden_pattern_respects_word_boundaries(tmp_path):
+    assert _forbidden_problems(_tree(tmp_path, GOOD + "Written for quimbys.\n")) == []
+
+
 def test_forbidden_name_in_any_file_fails(tmp_path):
-    problems = _problems(_tree(tmp_path, GOOD, extra={"notes.md": "by " + FORBIDDEN_WORDS[1]}))
+    problems = _forbidden_problems(_tree(tmp_path, GOOD, extra={"notes.md": "by zorblax"}))
     assert any("notes.md" in p and "forbidden name" in p for p in problems)
+
+
+def test_no_forbidden_names_skips_the_check(tmp_path):
+    tree = _tree(tmp_path, GOOD + "Written for zorblax.\n")
+    assert checker.check_skills(tree, tool_names={"job_status"}, forbidden_names=()) == []
+
+
+def test_parse_forbidden_names_splits_commas_and_lines():
+    text = "# comment\nzorblax, quimby\n\n  ,frob  \n"
+    assert checker.parse_forbidden_names(text) == ("zorblax", "quimby", "frob")
+
+
+def test_forbidden_names_come_from_env_first(tmp_path):
+    (tmp_path / checker.FORBIDDEN_FILE).write_text("fromfile\n", encoding="utf-8")
+    env = {checker.FORBIDDEN_ENV: "fromenv,other"}
+    assert checker.load_forbidden_names(tmp_path, environ=env) == ("fromenv", "other")
+
+
+def test_forbidden_names_fall_back_to_file(tmp_path):
+    (tmp_path / checker.FORBIDDEN_FILE).write_text("fromfile\n", encoding="utf-8")
+    assert checker.load_forbidden_names(tmp_path, environ={checker.FORBIDDEN_ENV: " "}) == ("fromfile",)
+
+
+def test_forbidden_names_default_to_none(tmp_path):
+    assert checker.load_forbidden_names(tmp_path, environ={}) == ()
+    assert checker.forbidden_regex(()) is None
+
+
+def test_invalid_forbidden_pattern_raises():
+    with pytest.raises(ValueError, match="invalid forbidden-name pattern"):
+        checker.forbidden_regex(("(unclosed",))
+
+
+def test_forbidden_names_file_is_git_ignored():
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert checker.FORBIDDEN_FILE in ignored
+
+
+def test_main_reports_skipped_check_without_names(monkeypatch, capsys):
+    monkeypatch.setattr(checker, "load_forbidden_names", lambda root: ())
+    assert checker.main() == 0
+    assert "forbidden-name check skipped" in capsys.readouterr().err
+
+
+def test_main_fails_on_invalid_pattern(monkeypatch, capsys):
+    monkeypatch.setattr(checker, "load_forbidden_names", lambda root: ("(unclosed",))
+    assert checker.main() == 1
+    assert "invalid forbidden-name pattern" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("name", ["mem0", "auggie", "knowledge-graph"])
